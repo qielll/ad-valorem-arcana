@@ -14,13 +14,29 @@ Name -> Category (optional) -> Source (fund / account) -> Status -> Date -> Amou
 After saving, the bot replies with a summary plus the balance of the fund
 used, and an **Undo** button to delete the transaction you just created.
 
+The bot also has an **allocation flow** that mirrors the web **Allocation**
+form (how much money a fund gets for one period):
+
+```
+Period -> Fund -> Amount -> Confirmation -> Saved
+```
+
+The period is picked with the This month / Next month buttons, or typed
+(`January 2027`, `Jan 2027`, `1/2027` — English or Indonesian month names).
+Saving uses the same rule as the web: there is **one allocation per fund
+per period**, so allocating again for the same fund + period **replaces**
+the old amount. The bot warns you about that before you confirm, and its
+Undo button restores the previous amount (or deletes the allocation if it
+was new).
+
 Available commands (Indonesian commands keep working; English aliases were
 added alongside them):
 
 | Command | What it does |
 |---|---|
-| `/start` | Show the menu (Add Transaction / View Balances) |
+| `/start` | Show the menu (Add Transaction / Allocate Funds / View Balances) |
 | `/catat` or `/add` | Start the recording flow |
+| `/alokasi` or `/allocate` | Start the allocation flow |
 | `/saldo` or `/balance` | Bank balances (Spending/Savings) and all fund balances |
 | `/batal` or `/cancel` | Cancel the flow in progress |
 | `/help` | Help on amount & date formats |
@@ -29,6 +45,7 @@ Formats the bot accepts (tuned for Indonesia — the web parser differs slightly
 
 - **Amounts:** `25000`, `25.000`, `1.250.000`, `25,5`, `25rb`, `150ribu`, `1,5jt`
 - **Dates:** `21 Nov 2026`, `21 Oktober 2026`, `21/11/2026`, `2026-11-21`, or the Today / Yesterday buttons. Typing `hari ini` or `kemarin` also still works.
+- **Periods (allocation flow):** `December 2026`, `Des 2026`, `Desember 2026`, `12/2026`, or the This month / Next month buttons.
 
 Behavior notes (same as the web):
 
@@ -138,8 +155,9 @@ You can check it anytime with `https://api.telegram.org/bot<TOKEN>/getWebhookInf
 
 Function logs are in the Supabase Dashboard -> Edge Functions -> `telegram-bot` -> Logs.
 
-## v1 Limitations
+## Limitations
 
-- **Creates** transactions only. Editing/deleting older transactions still happens on the web (Undo only covers the transaction just created in the same chat session).
+- **Creates** transactions and allocations only. Editing/deleting older rows still happens on the web (Undo only covers the row just created in the same chat session; for allocations, Undo restores the replaced amount).
 - No ledger entries and no one-line quick entry mode — those are v2 candidates.
+- Marking a Planned transaction as Done from the bot is not supported yet.
 - Single user only (a one-ID allowlist).

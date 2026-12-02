@@ -8,6 +8,10 @@
 //   -> Status (Done/Planned) -> Tanggal -> Nominal -> Konfirmasi -> Simpan.
 // Transaksi dari bot TIDAK membuat baris ledger otomatis — sama seperti simpan
 // transaksi di web (entri ledger adalah alur terpisah).
+// Alur alokasi (/allocate, alias /alokasi) meniru saveAllocation di web:
+//   Periode -> Fund -> Nominal -> Konfirmasi -> Simpan,
+// dengan upsert satu alokasi per fund per periode — mengalokasikan ulang
+// fund+periode yang sama MENGGANTI nominal lama, persis seperti web.
 //
 // Keamanan (fungsi ini pada dasarnya memegang akses tulis penuh ke database):
 //   1. verify_jwt harus MATI untuk fungsi ini (Telegram tidak bisa mengirim JWT
@@ -23,14 +27,20 @@
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import {
+  allocSummaryLines,
   fmtDateId,
   formatRupiah,
   parseAmountId,
   parseDateId,
+  parsePeriodId,
+  periodLabel,
   periodMonthName,
+  periodOfISO,
   periodYear,
+  shiftPeriod,
   summaryLines,
   todayISOJakarta,
+  type AllocDraft,
   type TxDraft,
 } from "./logic.ts";
 
@@ -47,11 +57,16 @@ const supabase = createClient(
 // Sesi percakapan kedaluwarsa setelah 2 jam tidak aktif.
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 
-type Step = "name" | "category" | "source" | "status" | "date" | "amount" | "confirm" | "saving";
+type Step =
+  | "name" | "category" | "source" | "status" | "date" | "amount" | "confirm" | "saving"
+  | "alloc_period" | "alloc_fund" | "alloc_amount" | "alloc_confirm" | "alloc_saving";
 
 interface Session {
   step: Step;
   draft: TxDraft;
+  // Draf alokasi hanya ada selama alur alokasi; disimpan bersarang di kolom
+  // `draft` (jsonb) milik telegram_session dengan kunci "__alloc".
+  alloc?: AllocDraft;
 }
 
 /* ---------------- Telegram API ---------------- */
@@ -92,6 +107,7 @@ const cancelButton: TgKeyboard = {
 const menuKeyboard: TgKeyboard = {
   inline_keyboard: [
     [{ text: "➕ Add Transaction", callback_data: "menu:catat" }],
+    [{ text: "📊 Allocate Funds", callback_data: "menu:alokasi" }],
     [{ text: "💰 View Balances", callback_data: "menu:saldo" }],
   ],
 };
@@ -113,7 +129,13 @@ async function getSession(chatId: number): Promise<Session | null> {
     await clearSession(chatId);
     return null;
   }
-  return { step: data.step as Step, draft: (data.draft ?? {}) as TxDraft };
+  const raw = (data.draft ?? {}) as Record<string, unknown>;
+  const { __alloc, ...txDraft } = raw;
+  return {
+    step: data.step as Step,
+    draft: txDraft as TxDraft,
+    alloc: (__alloc as AllocDraft) ?? undefined,
+  };
 }
 
 async function setSession(chatId: number, userId: number, session: Session): Promise<void> {
@@ -121,7 +143,7 @@ async function setSession(chatId: number, userId: number, session: Session): Pro
     chat_id: chatId,
     user_id: userId,
     step: session.step,
-    draft: session.draft,
+    draft: { ...session.draft, ...(session.alloc ? { __alloc: session.alloc } : {}) },
     updated_at: new Date().toISOString(),
   });
   if (error) console.error("setSession:", error.message);
@@ -227,9 +249,7 @@ async function fundBalanceText(fundId: string): Promise<string | null> {
 
 /* ---------------- Simpan transaksi (port dari saveTransaction di web) ---------------- */
 
-async function ensurePeriodId(iso: string): Promise<string> {
-  const month = periodMonthName(iso);
-  const year = periodYear(iso);
+async function ensurePeriodByMonthYear(month: string, year: number): Promise<string> {
   const found = await supabase
     .from("periode")
     .select("id")
@@ -246,6 +266,10 @@ async function ensurePeriodId(iso: string): Promise<string> {
     .single();
   if (created.error) throw new Error(created.error.message);
   return created.data.id as string;
+}
+
+async function ensurePeriodId(iso: string): Promise<string> {
+  return ensurePeriodByMonthYear(periodMonthName(iso), periodYear(iso));
 }
 
 async function insertTransaction(d: TxDraft): Promise<string> {
@@ -267,6 +291,56 @@ async function insertTransaction(d: TxDraft): Promise<string> {
     is_planned: d.status === "planned",
   };
   const { data, error } = await supabase.from("transaction").insert(row).select("id").single();
+  if (error) throw new Error(error.message);
+  return data.id as string;
+}
+
+/* ---------------- Alokasi (port dari saveAllocation di web) ---------------- */
+
+async function findPeriodId(month: string, year: number): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("periode")
+    .select("id")
+    .eq("periode_month", month)
+    .eq("periode_year", year)
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return (data?.id as string) ?? null;
+}
+
+async function findAllocation(
+  periodeId: string,
+  fundId: string,
+): Promise<{ id: string; amount: number } | null> {
+  const { data, error } = await supabase
+    .from("allocation")
+    .select("id, amount")
+    .eq("periode_id", periodeId)
+    .eq("fund_id", fundId)
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  return { id: data.id as string, amount: Number(data.amount) };
+}
+
+async function upsertAllocation(a: AllocDraft): Promise<string> {
+  // Validasi yang sama dengan web: periode wajib, fund wajib, nominal angka >= 0.
+  if (!a.periodMonth || !a.periodYear) throw new Error("The period has not been set.");
+  if (!a.fundId) throw new Error("No fund has been selected.");
+  if (a.amount === undefined || !(a.amount >= 0)) {
+    throw new Error("The amount must be a number, 0 or more.");
+  }
+  const periodeId = await ensurePeriodByMonthYear(a.periodMonth, a.periodYear);
+  const row = { periode_id: periodeId, fund_id: a.fundId, amount: a.amount };
+  // Satu alokasi per fund per periode: mengalokasikan lagi berarti mengganti
+  // nominalnya (upsert dengan onConflict yang sama seperti web).
+  const { data, error } = await supabase
+    .from("allocation")
+    .upsert(row, { onConflict: "periode_id,fund_id" })
+    .select("id")
+    .single();
   if (error) throw new Error(error.message);
   return data.id as string;
 }
@@ -359,6 +433,124 @@ async function doSave(chatId: number, userId: number, session: Session): Promise
   }
 }
 
+/* ---------------- Alur alokasi ---------------- */
+
+async function fundKeyboard(): Promise<TgKeyboard> {
+  const { data, error } = await supabase
+    .from("fund")
+    .select("id, fund_name")
+    .order("created_at", { ascending: true });
+  if (error) throw new Error(error.message);
+  const rows: TgButton[][] = (data ?? []).map((f) => [
+    { text: `🗂️ ${f.fund_name as string}`, callback_data: `alf:${f.id}` },
+  ]);
+  rows.push([{ text: "❌ Cancel", callback_data: "flow:cancel" }]);
+  return { inline_keyboard: rows };
+}
+
+async function startAllocFlow(chatId: number, userId: number): Promise<void> {
+  const cur = periodOfISO(todayISOJakarta());
+  const next = shiftPeriod(cur.month, cur.year, 1);
+  await setSession(chatId, userId, { step: "alloc_period", draft: {}, alloc: {} });
+  await send(
+    chatId,
+    "📊 New allocation — set how much money a fund gets for one period.\n\nWhich period? Tap a button, or type a period (e.g. January 2027 or 1/2027):",
+    {
+      inline_keyboard: [
+        [{ text: `📅 This month — ${periodLabel(cur.month, cur.year)}`, callback_data: "alp:this" }],
+        [{ text: `⏭️ Next month — ${periodLabel(next.month, next.year)}`, callback_data: "alp:next" }],
+        [{ text: "❌ Cancel", callback_data: "flow:cancel" }],
+      ],
+    },
+  );
+}
+
+async function askAllocFund(chatId: number, userId: number, alloc: AllocDraft): Promise<void> {
+  await setSession(chatId, userId, { step: "alloc_fund", draft: {}, alloc });
+  await send(
+    chatId,
+    `Period: ${periodLabel(alloc.periodMonth ?? "", alloc.periodYear ?? 0)}\n\nWhich fund gets the money?`,
+    await fundKeyboard(),
+  );
+}
+
+async function askAllocAmount(chatId: number, userId: number, alloc: AllocDraft): Promise<void> {
+  // Cek alokasi yang sudah ada untuk fund+periode ini, supaya user diperingatkan
+  // sebelum mengganti nominalnya (dan supaya Undo bisa memulihkannya).
+  alloc.existingId = null;
+  alloc.existingAmount = null;
+  if (alloc.periodMonth && alloc.periodYear && alloc.fundId) {
+    const periodeId = await findPeriodId(alloc.periodMonth, alloc.periodYear);
+    if (periodeId) {
+      const ex = await findAllocation(periodeId, alloc.fundId);
+      if (ex) {
+        alloc.existingId = ex.id;
+        alloc.existingAmount = ex.amount;
+      }
+    }
+  }
+  await setSession(chatId, userId, { step: "alloc_amount", draft: {}, alloc });
+  const note = alloc.existingAmount !== null && alloc.existingAmount !== undefined
+    ? `\n\n⚠️ ${alloc.fundName} already has ${formatRupiah(alloc.existingAmount)} for this period — the new amount will REPLACE it.`
+    : "";
+  await send(
+    chatId,
+    `How much goes to ${alloc.fundName} for ${periodLabel(alloc.periodMonth ?? "", alloc.periodYear ?? 0)}?\n(e.g. 500000, 500.000, 500rb)${note}`,
+    cancelButton,
+  );
+}
+
+async function askAllocConfirm(chatId: number, userId: number, alloc: AllocDraft): Promise<void> {
+  await setSession(chatId, userId, { step: "alloc_confirm", draft: {}, alloc });
+  await send(chatId, `Please check before saving:\n\n${allocSummaryLines(alloc).join("\n")}`, {
+    inline_keyboard: [
+      [{ text: "✅ Save", callback_data: "acf:save" }],
+      [{ text: "❌ Cancel", callback_data: "flow:cancel" }],
+    ],
+  });
+}
+
+async function doAllocSave(chatId: number, userId: number, session: Session): Promise<void> {
+  // Kunci sesi lebih dulu, sama seperti simpan transaksi.
+  await setSession(chatId, userId, { step: "alloc_saving", draft: {}, alloc: session.alloc });
+  const alloc = session.alloc ?? {};
+  try {
+    const id = await upsertAllocation(alloc);
+    await clearSession(chatId);
+    let text = `✅ Allocation saved!\n\n${allocSummaryLines(alloc).join("\n")}`;
+    if (alloc.fundId) {
+      const bal = await fundBalanceText(alloc.fundId);
+      if (bal) text += `\n\n${bal}`;
+    }
+    const replaced = alloc.existingId !== null && alloc.existingId !== undefined &&
+      alloc.existingAmount !== null && alloc.existingAmount !== undefined;
+    await send(chatId, text, {
+      inline_keyboard: [
+        [{
+          text: replaced
+            ? "↩️ Undo (restore the previous amount)"
+            : "↩️ Undo (delete this allocation)",
+          callback_data: replaced ? `aundo:${id}:${alloc.existingAmount}` : `aundo:${id}:new`,
+        }],
+        [{ text: "📊 Allocate another", callback_data: "menu:alokasi" }],
+        [{ text: "💰 View Balances", callback_data: "menu:saldo" }],
+      ],
+    });
+  } catch (e) {
+    await setSession(chatId, userId, { step: "alloc_confirm", draft: {}, alloc });
+    await send(
+      chatId,
+      `⚠️ Failed to save: ${e instanceof Error ? e.message : String(e)}\nYour draft is safe — tap Save to try again, or Cancel.`,
+      {
+        inline_keyboard: [
+          [{ text: "✅ Save", callback_data: "acf:save" }],
+          [{ text: "❌ Cancel", callback_data: "flow:cancel" }],
+        ],
+      },
+    );
+  }
+}
+
 /* ---------------- Penanganan update Telegram ---------------- */
 
 interface TgUser { id: number }
@@ -390,6 +582,7 @@ async function handleMessage(msg: TgMessage): Promise<void> {
     return;
   }
   if (text === "/catat" || text === "/add") return startFlow(chatId, userId);
+  if (text === "/alokasi" || text === "/allocate") return startAllocFlow(chatId, userId);
   if (text === "/saldo" || text === "/balance") {
     await send(chatId, await balancesText(), menuKeyboard);
     return;
@@ -402,7 +595,7 @@ async function handleMessage(msg: TgMessage): Promise<void> {
   if (text === "/help") {
     await send(
       chatId,
-      "Commands:\n/catat or /add — record a new transaction\n/saldo or /balance — view bank & fund balances\n/batal or /cancel — cancel the flow in progress\n\nFor amounts, formats like 25.000, 25rb, or 1,5jt are accepted. For dates, e.g. 21 Nov 2026, 21/11/2026, 2026-11-21.",
+      "Commands:\n/catat or /add — record a new transaction\n/alokasi or /allocate — set a fund's allocation for a period\n/saldo or /balance — view bank & fund balances\n/batal or /cancel — cancel the flow in progress\n\nFor amounts, formats like 25.000, 25rb, or 1,5jt are accepted. For dates, e.g. 21 Nov 2026, 21/11/2026, 2026-11-21.",
       menuKeyboard,
     );
     return;
@@ -458,6 +651,38 @@ async function handleMessage(msg: TgMessage): Promise<void> {
       await send(chatId, "Saving, please wait…");
       return;
     }
+    case "alloc_period": {
+      const p = parsePeriodId(text);
+      if (!p) {
+        await send(chatId, "That period isn't recognized. Examples: December 2026, Des 2026, or 12/2026 — or tap one of the buttons above.", cancelButton);
+        return;
+      }
+      session.alloc = { ...(session.alloc ?? {}), periodMonth: p.month, periodYear: p.year };
+      await askAllocFund(chatId, userId, session.alloc);
+      return;
+    }
+    case "alloc_amount": {
+      const amount = parseAmountId(text);
+      if (amount === null || amount < 0) {
+        await send(chatId, "That amount isn't valid — it must be a number, 0 or more. Examples: 500000, 500.000, 500rb.", cancelButton);
+        return;
+      }
+      session.alloc = { ...(session.alloc ?? {}), amount };
+      await askAllocConfirm(chatId, userId, session.alloc);
+      return;
+    }
+    case "alloc_fund": {
+      await send(chatId, "Please tap one of the fund buttons above — or send /cancel to stop.", cancelButton);
+      return;
+    }
+    case "alloc_confirm": {
+      await send(chatId, "Tap ✅ Save to save, or ❌ Cancel.");
+      return;
+    }
+    case "alloc_saving": {
+      await send(chatId, "Saving, please wait…");
+      return;
+    }
   }
 }
 
@@ -474,6 +699,7 @@ async function handleCallback(cb: TgCallback): Promise<void> {
   await answerCallback(cb.id);
 
   if (data === "menu:catat") return startFlow(chatId, userId);
+  if (data === "menu:alokasi") return startAllocFlow(chatId, userId);
   if (data === "menu:saldo") {
     await send(chatId, await balancesText(), menuKeyboard);
     return;
@@ -489,6 +715,20 @@ async function handleCallback(cb: TgCallback): Promise<void> {
     await send(
       chatId,
       error ? `⚠️ Failed to delete: ${error.message}` : "↩️ Transaction deleted (undo successful).",
+      menuKeyboard,
+    );
+    return;
+  }
+  if (data.startsWith("aundo:")) {
+    // "aundo:<id>:new" menghapus alokasi yang baru dibuat;
+    // "aundo:<id>:<nominal>" memulihkan nominal sebelum penggantian.
+    const [, allocId, prev] = data.split(":");
+    const res = prev === "new"
+      ? await supabase.from("allocation").delete().eq("id", allocId)
+      : await supabase.from("allocation").update({ amount: Number(prev) }).eq("id", allocId);
+    await send(
+      chatId,
+      res.error ? `⚠️ Failed to undo: ${res.error.message}` : "↩️ Allocation undone.",
       menuKeyboard,
     );
     return;
@@ -551,6 +791,31 @@ async function handleCallback(cb: TgCallback): Promise<void> {
 
   if (data === "cf:save" && session.step === "confirm") {
     await doSave(chatId, userId, session);
+    return;
+  }
+
+  if (data.startsWith("alp:") && session.step === "alloc_period") {
+    const cur = periodOfISO(todayISOJakarta());
+    const p = data === "alp:next" ? shiftPeriod(cur.month, cur.year, 1) : cur;
+    session.alloc = { ...(session.alloc ?? {}), periodMonth: p.month, periodYear: p.year };
+    await askAllocFund(chatId, userId, session.alloc);
+    return;
+  }
+
+  if (data.startsWith("alf:") && session.step === "alloc_fund") {
+    const id = data.slice("alf:".length);
+    const name = await sourceName("fund", id);
+    if (!name) {
+      await send(chatId, "Fund not found. Try again.", await fundKeyboard());
+      return;
+    }
+    session.alloc = { ...(session.alloc ?? {}), fundId: id, fundName: name };
+    await askAllocAmount(chatId, userId, session.alloc);
+    return;
+  }
+
+  if (data === "acf:save" && session.step === "alloc_confirm") {
+    await doAllocSave(chatId, userId, session);
     return;
   }
 }

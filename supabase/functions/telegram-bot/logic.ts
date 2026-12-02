@@ -158,6 +158,72 @@ export interface TxDraft {
   amount?: number;
 }
 
+/** Draf alokasi yang dikumpulkan selama alur alokasi bot. */
+export interface AllocDraft {
+  periodMonth?: string; // nama bulan Inggris, seperti yang disimpan tabel `periode`
+  periodYear?: number;
+  fundId?: string;
+  fundName?: string;
+  amount?: number;
+  existingId?: string | null; // id alokasi lama untuk periode+fund yang sama (bila ada)
+  existingAmount?: number | null; // nominal alokasi lama itu, untuk peringatan & undo
+}
+
+/** Label periode: ("December", 2026) -> "December 2026" (format yang dipakai web). */
+export function periodLabel(month: string, year: number): string {
+  return `${month} ${year}`;
+}
+
+/** Periode (nama bulan Inggris + tahun) dari sebuah tanggal ISO. */
+export function periodOfISO(iso: string): { month: string; year: number } {
+  return { month: periodMonthName(iso), year: periodYear(iso) };
+}
+
+/** Geser periode sebanyak `offset` bulan (untuk tombol "bulan depan"). */
+export function shiftPeriod(
+  month: string,
+  year: number,
+  offset: number,
+): { month: string; year: number } {
+  const total = MONTHS_EN.indexOf(month) + offset;
+  return {
+    month: MONTHS_EN[((total % 12) + 12) % 12],
+    year: year + Math.floor(total / 12),
+  };
+}
+
+/**
+ * Parse periode dari teks chat: "December 2026", "Des 2026", "Desember 2026",
+ * "12/2026". Nama bulan Inggris/Indonesia (awalan 3 huruf). Mengembalikan
+ * nama bulan Inggris + tahun (yang disimpan tabel `periode`), atau null.
+ */
+export function parsePeriodId(text: string): { month: string; year: number } | null {
+  const t = String(text ?? "").trim();
+  let m = /^([A-Za-z]{3,})\.?\s+(\d{4})$/.exec(t);
+  if (m && monthIndex(m[1]) >= 0) return { month: MONTHS_EN[monthIndex(m[1])], year: +m[2] };
+  m = /^(\d{1,2})[/-](\d{4})$/.exec(t);
+  if (m && +m[1] >= 1 && +m[1] <= 12) return { month: MONTHS_EN[+m[1] - 1], year: +m[2] };
+  return null;
+}
+
+/** Baris-baris ringkasan draf alokasi, dipakai di layar konfirmasi dan pesan sukses. */
+export function allocSummaryLines(a: AllocDraft): string[] {
+  const lines = [
+    `Period: ${a.periodMonth && a.periodYear ? periodLabel(a.periodMonth, a.periodYear) : "-"}`,
+    `Fund: ${a.fundName ?? "-"}`,
+    `Amount: ${a.amount !== undefined ? formatRupiah(a.amount) : "-"}`,
+  ];
+  if (
+    a.existingAmount !== null && a.existingAmount !== undefined &&
+    a.amount !== undefined && a.existingAmount !== a.amount
+  ) {
+    lines.push(
+      `⚠️ Replaces the current allocation of ${formatRupiah(a.existingAmount)} for this fund & period.`,
+    );
+  }
+  return lines;
+}
+
 /** Baris-baris ringkasan draf, dipakai di layar konfirmasi dan pesan sukses. */
 export function summaryLines(d: TxDraft): string[] {
   const lines = [
