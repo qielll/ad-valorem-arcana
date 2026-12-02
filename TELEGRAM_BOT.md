@@ -29,14 +29,34 @@ the old amount. The bot warns you about that before you confirm, and its
 Undo button restores the previous amount (or deletes the allocation if it
 was new).
 
+The bot can also **pay a ledger debt** (Pay Ledger), mirroring the web's
+Pay button on the Ledger list:
+
+```
+Ledger -> Amount -> Paying fund -> Confirmation -> Saved
+```
+
+Only ledgers with an unpaid remainder are offered. Saving records a
+payment transaction on the chosen fund (dated today, category `Ledger`)
+and raises the ledger's Paid amount in the same step — exactly like the
+web. The confirmation screen shows the unpaid remainder after the
+payment, and the Undo button reverses the payment (Paid restored,
+transaction deleted). Amounts above the unpaid remainder are rejected.
+
+> The `/pay` flow needs the Pay Ledger database migration
+> (`supabase/migrations/20261202000000_pay_ledger.sql`) applied to the live
+> database — it adds the `transaction.ledger_id` column the payment
+> transactions rely on.
+
 Available commands (Indonesian commands keep working; English aliases were
 added alongside them):
 
 | Command | What it does |
 |---|---|
-| `/start` | Show the menu (Add Transaction / Allocate Funds / View Balances) |
+| `/start` | Show the menu (Add Transaction / Allocate Funds / Pay Ledger / View Balances) |
 | `/catat` or `/add` | Start the recording flow |
 | `/alokasi` or `/allocate` | Start the allocation flow |
+| `/pay` or `/bayar` | Start the ledger payment flow |
 | `/saldo` or `/balance` | Bank balances (Spending/Savings) and all fund balances |
 | `/batal` or `/cancel` | Cancel the flow in progress |
 | `/help` | Help on amount & date formats |
@@ -157,7 +177,7 @@ Function logs are in the Supabase Dashboard -> Edge Functions -> `telegram-bot` 
 
 ## Limitations
 
-- **Creates** transactions and allocations only. Editing/deleting older rows still happens on the web (Undo only covers the row just created in the same chat session; for allocations, Undo restores the replaced amount).
-- No ledger entries and no one-line quick entry mode — those are v2 candidates.
+- **Creates** transactions and allocations, and **pays** ledgers. Creating ledger entries still happens on the web, as does editing/deleting older rows (Undo only covers the action just taken in the same chat session; for allocations, Undo restores the replaced amount; for payments, Undo reverses the payment).
+- No one-line quick entry mode yet.
 - Marking a Planned transaction as Done from the bot is not supported yet.
 - Single user only (a one-ID allowlist).

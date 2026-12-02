@@ -224,6 +224,33 @@ export function allocSummaryLines(a: AllocDraft): string[] {
   return lines;
 }
 
+/** Draf pembayaran ledger yang dikumpulkan selama alur /pay. */
+export interface PayDraft {
+  ledgerId?: string;
+  ledgerName?: string;
+  total?: number;
+  paid?: number;
+  fundId?: string;
+  fundName?: string;
+  amount?: number; // nominal pembayaran ini
+  date?: string; // ISO; pembayaran selalu bertanggal hari ini di bot
+}
+
+/** Baris-baris ringkasan draf pembayaran ledger untuk konfirmasi & pesan sukses. */
+export function paySummaryLines(p: PayDraft): string[] {
+  const unpaid = (p.total ?? 0) - (p.paid ?? 0);
+  const lines = [
+    `Ledger: ${p.ledgerName ?? "-"}`,
+    `Paying from: ${p.fundName ?? "-"}`,
+    `Amount: ${p.amount !== undefined ? formatRupiah(p.amount) : "-"}`,
+    `Date: ${p.date ? fmtDateId(p.date) : "-"}`,
+  ];
+  if (p.amount !== undefined) {
+    lines.push(`Unpaid after payment: ${formatRupiah(Math.max(0, unpaid - p.amount))}`);
+  }
+  return lines;
+}
+
 /** Baris-baris ringkasan draf, dipakai di layar konfirmasi dan pesan sukses. */
 export function summaryLines(d: TxDraft): string[] {
   const lines = [

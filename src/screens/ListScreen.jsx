@@ -3,16 +3,19 @@ import { useKeys } from '../hooks/useKeys.js'
 import { useCursor, useRail } from '../hooks/useCursor.js'
 import Shape from '../components/Shape.jsx'
 import EditCells from '../components/EditCells.jsx'
+import PayLedgerForm from '../components/PayLedgerForm.jsx'
 import { FloppyIcon, FloppyLoader } from '../components/Floppy.jsx'
+import { fmtDate, parseNum, todayISO } from '../lib/format.js'
 import { LISTS } from '../lists.jsx'
 
 const TOOL =
   'absolute top-37 flex h-80 w-80 items-center justify-center r-12 bg-sky-light text-navy transition-transform duration-120 ease-[var(--ease)] enabled:hover:scale-110 enabled:active:scale-90 disabled:opacity-40'
 
-export default function ListScreen({ list, rows, onRows, onSave, options, onList, onBack }) {
+export default function ListScreen({ list, rows, onRows, onSave, options, onList, onBack, payTarget, onPay, onClearPay }) {
   const [sel, setSel] = useState(0)
   const [menu, setMenu] = useState(null) // index of the row showing the small Edit popover
   const [editing, setEditing] = useState(null) // { i, draft, isNew }
+  const [paying, setPaying] = useState(null) // { ledger, draft } selama mode bayar ledger
   const [invalid, setInvalid] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(null)
@@ -22,6 +25,27 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
 
   useCursor(rowsRef, sel, [rows.length, list])
   const rail = useRail(scrollRef, [rows.length, list])
+
+  // Mode bayar dibuka dari tombol Pay di ActionScreen: payTarget adalah baris
+  // ledger yang dipilih di sana. Draft awal: fund Debts bila ada, nominal =
+  // sisa unpaid, tanggal = hari ini.
+  useEffect(() => {
+    if (!payTarget) return
+    const funds = options.fund ?? []
+    setPaying({
+      ledger: payTarget,
+      draft: {
+        fund: funds.includes('Debts') ? 'Debts' : funds[0] ?? '',
+        amount: payTarget.unpaid,
+        date: fmtDate(todayISO()),
+      },
+    })
+    setSel(Math.max(0, rows.findIndex((r) => r.id === payTarget.id)))
+    setMenu(null)
+    setError(null)
+    onClearPay?.()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [payTarget])
 
   useEffect(() => {
     if (menu === null) return
@@ -35,19 +59,20 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
   const cancelEdit = () => {
     if (editing?.isNew) onRows(rows.slice(1))
     setEditing(null)
+    setPaying(null)
     setInvalid(false)
     setError(null)
   }
 
   const startEdit = (i) => {
-    if (editing || saving || !rows[i]) return
+    if (editing || paying || saving || !rows[i]) return
     setSel(i)
     setMenu(null)
     setEditing({ i, draft: { ...rows[i] }, isNew: false })
   }
 
   const addRow = () => {
-    if (editing || saving) return
+    if (editing || paying || saving) return
     const draft = { ...cfg.blank, ...cfg.defaults?.() }
     onRows([draft, ...rows])
     setSel(0)
@@ -58,6 +83,28 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
   }
 
   const save = async () => {
+    if (paying) {
+      if (saving) return
+      // Validasi cerminan guard payLedger di api.js (backend tetap memeriksa ulang).
+      const amount = parseNum(paying.draft.amount)
+      const unpaid = parseNum(paying.ledger.unpaid) ?? 0
+      if (!paying.draft.fund || amount === null || amount <= 0 || amount > unpaid) {
+        setInvalid(true)
+        return
+      }
+      setInvalid(false)
+      setError(null)
+      setSaving(true)
+      try {
+        await onPay(paying.ledger, paying.draft)
+        setPaying(null)
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Could not save.')
+      } finally {
+        setSaving(false)
+      }
+      return
+    }
     if (!editing || saving) return
     const required = cfg.fields.find((f) => f && !f.kind).key
     if (!String(editing.draft[required] ?? '').trim()) {
@@ -88,6 +135,11 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
 
   useKeys((e) => {
     if (saving) return
+    if (paying) {
+      if (e.key === 'Escape') cancelEdit()
+      else if (e.key === 'Enter') save()
+      return
+    }
     if (editing) {
       if (e.key === 'Escape') cancelEdit()
       else if (e.key === 'Enter') save()
@@ -159,7 +211,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
       {/* Add / save, beside the page switcher */}
       <button
         onClick={addRow}
-        disabled={!!editing || saving}
+        disabled={!!editing || !!paying || saving}
         aria-label="Add row"
         title="Add row"
         className={`${TOOL} left-721`}
@@ -170,7 +222,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
       </button>
       <button
         onClick={save}
-        disabled={!editing || saving}
+        disabled={(!editing && !paying) || saving}
         aria-label="Save row"
         title="Save row"
         className={`${TOOL} left-813`}
@@ -208,13 +260,14 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
             <div className={`cursor ${cfg.radius} bg-navy`} aria-hidden="true" />
             {rows.map((r, i) => {
               const isEditing = editing?.i === i
+              const isPaying = paying?.ledger.id === r.id
               return (
                 <div
                   key={i}
                   data-row={i}
-                  onMouseEnter={() => !editing && setSel(i)}
+                  onMouseEnter={() => !editing && !paying && setSel(i)}
                   onClick={() => {
-                    if (editing) return
+                    if (editing || paying) return
                     setSel(i)
                     setMenu((m) => (m === i ? null : i))
                   }}
@@ -233,6 +286,17 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
                       disabled={saving}
                       onChange={(patch) =>
                         setEditing((e) => ({ ...e, draft: { ...e.draft, ...patch } }))
+                      }
+                    />
+                  ) : isPaying ? (
+                    <PayLedgerForm
+                      ledger={paying.ledger}
+                      draft={paying.draft}
+                      funds={options.fund ?? []}
+                      invalid={invalid}
+                      disabled={saving}
+                      onChange={(patch) =>
+                        setPaying((p) => ({ ...p, draft: { ...p.draft, ...patch } }))
                       }
                     />
                   ) : (

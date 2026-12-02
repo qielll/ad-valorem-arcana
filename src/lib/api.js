@@ -161,7 +161,7 @@ async function fetchTransactions() {
   const { data, error } = await supabase
     .from('transaction')
     .select(
-      'id, transaction_name, amount, transaction_date, transaction_status, is_planned, account:account_id(account_name, account_type), fund:fund_id(fund_name), category:category_id(name)',
+      'id, transaction_name, amount, transaction_date, transaction_status, is_planned, ledger_id, account:account_id(account_name, account_type), fund:fund_id(fund_name), category:category_id(name)',
     )
     .order('transaction_date', { ascending: false })
     .order('created_at', { ascending: false })
@@ -179,6 +179,8 @@ async function fetchTransactions() {
     type: t.fund ? 'out' : t.account?.account_type === 'income' ? 'in' : 'out',
     amount: fmtNum(t.amount),
     date: fmtDate(t.transaction_date),
+    // Terisi hanya pada transaksi pembayaran ledger (fitur Pay Ledger).
+    ledgerId: t.ledger_id ?? null,
   }))
 }
 
@@ -269,6 +271,12 @@ export async function fetchAll() {
 const text = (v) => String(v ?? '').trim()
 
 async function saveTransaction(d, ctx, id) {
+  // Transaksi pembayaran ledger diatur dari tab Ledger, bukan diedit di sini —
+  // mengubah nominalnya di sini akan membuat Paid di ledger tidak sinkron.
+  need(
+    !(id && d.ledgerId),
+    "This transaction is a ledger payment and can't be edited. To change it, adjust the Paid amount on the Ledger tab.",
+  )
   need(text(d.name), 'Name is required.')
   // Sumber uang dicari berdasarkan nama di kedua tabel; nama tidak boleh bentrok
   // antar account dan fund (diperiksa saat menyimpan account/fund).
@@ -409,6 +417,72 @@ async function saveLedger(d, original) {
   }
 }
 
+/**
+ * Membayar satu baris ledger dari sebuah fund (Pay Ledger, Opsi A).
+ * Dua tulis berurutan: (1) insert transaksi pembayaran (ledger_id terisi,
+ * kategori sistem "Ledger", selalu completed dan fund-only), lalu
+ * (2) naikkan repaid_amount + hitung ulang status ledger. Bila tulis kedua
+ * gagal, transaksi pembayaran dihapus lagi (rollback — pola saveLedger).
+ * `ledgerRow` adalah baris UI dari fetchLedger; `draft` = { fund, amount, date }
+ * dalam bentuk UI (nama fund, teks nominal, teks tanggal).
+ */
+export async function payLedger(ledgerRow, draft, ctx) {
+  const fund = (ctx.funds ?? []).find((f) => f.name === draft.fund)
+  need(fund, 'Pick the paying fund first.')
+  const amount = parseNum(draft.amount)
+  need(amount !== null && amount > 0, 'Payment amount must be a number greater than 0.')
+  const date = parseDate(draft.date)
+  need(date, 'Date must look like 28 Oct 2026 or 2026-10-28.')
+
+  // Baca ulang angka ledger dari database (bukan dari baris UI) supaya guard akurat.
+  const fresh = await supabase
+    .from('ledger')
+    .select('id, repaid_amount, transaction:transaction_id(transaction_name, amount)')
+    .eq('id', ledgerRow.id)
+    .single()
+  check(fresh.error)
+  const total = Number(fresh.data.transaction?.amount ?? 0)
+  const paid = Number(fresh.data.repaid_amount ?? 0)
+  need(total > 0, 'Ledger entry not found.')
+  need(
+    paid + amount <= total,
+    `Payment exceeds the unpaid remainder (${fmtNum(total - paid)} left).`,
+  )
+
+  const t = await supabase
+    .from('transaction')
+    .insert({
+      transaction_name: `Pay: ${fresh.data.transaction.transaction_name}`,
+      category_id: await ensureCategoryId('Ledger'),
+      amount,
+      transaction_date: date,
+      transaction_status: 'completed',
+      is_planned: false,
+      account_id: null,
+      fund_id: fund.id,
+      periode_id: await periodIdFor(date),
+      ledger_id: ledgerRow.id,
+    })
+    .select('id')
+    .single()
+  check(t.error)
+
+  const newPaid = paid + amount
+  const l = await supabase
+    .from('ledger')
+    .update({
+      repaid_amount: newPaid,
+      repayment_status: newPaid >= total ? 'paid' : 'partial',
+    })
+    .eq('id', ledgerRow.id)
+  if (l.error) {
+    // Rollback: hapus transaksi pembayaran yang baru dibuat.
+    await supabase.from('transaction').delete().eq('id', t.data.id)
+    check(l.error)
+  }
+  return t.data.id
+}
+
 async function savePeriod(d, id) {
   const p = parsePeriod(d.name)
   need(p, 'Name must look like October 2026.')
@@ -458,6 +532,12 @@ export async function saveRow(list, draft, original, ctx) {
 const TABLES = ['transaction', 'account', 'ledger', 'periode', 'allocation', 'fund', 'category']
 
 export async function removeRow(list, row) {
+  // Keputusan user 2026-12-02: transaksi pembayaran ledger TIDAK boleh dihapus —
+  // menghapusnya tanpa membalikkan repaid_amount akan merusak Paid tanpa jejak.
+  need(
+    !(list === 0 && row?.ledgerId),
+    "This transaction is a ledger payment and can't be deleted. To change it, adjust the Paid amount on the Ledger tab.",
+  )
   const { error } = await supabase.from(TABLES[list]).delete().eq('id', row.id)
   check(error)
 }

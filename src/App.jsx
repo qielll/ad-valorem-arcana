@@ -4,7 +4,7 @@ import ListScreen from './screens/ListScreen.jsx'
 import ActionScreen from './screens/ActionScreen.jsx'
 import Login from './screens/Login.jsx'
 import { FloppyLoader } from './components/Floppy.jsx'
-import { fetchAll, fetchBanks, removeRow, saveRow } from './lib/api.js'
+import { fetchAll, fetchBanks, payLedger, removeRow, saveRow } from './lib/api.js'
 import { isConfigured, supabase } from './lib/supabase.js'
 import { useSession } from './hooks/useSession.js'
 
@@ -34,6 +34,7 @@ function Main({ lite, onToggleLite }) {
   const [tab, setTab] = useState(0)
   const [list, setList] = useState(0)
   const [pendingConfirm, setPendingConfirm] = useState(start === 'confirm')
+  const [payTarget, setPayTarget] = useState(null) // baris ledger yang dibuka dalam mode bayar di ListScreen
 
   // store[i] holds the rows of LISTS[i], straight from the backend (null while loading).
   const [store, setStore] = useState(null)
@@ -78,6 +79,12 @@ function Main({ lite, onToggleLite }) {
     await reload()
   }
 
+  // Pay Ledger: ListScreen menangkap error-nya ke pill error, sama seperti save.
+  const pay = async (ledgerRow, draft) => {
+    await payLedger(ledgerRow, draft, { accounts, funds, categories })
+    await reload()
+  }
+
   const remove = async (row) => {
     try {
       await removeRow(list, row)
@@ -117,6 +124,10 @@ function Main({ lite, onToggleLite }) {
           startConfirm={pendingConfirm}
           onBack={() => go('main')}
           onOpenList={() => go('list')}
+          onPay={(row) => {
+            setPayTarget(row)
+            go('list')
+          }}
         />
       )}
       {screen === 'list' && (
@@ -128,6 +139,9 @@ function Main({ lite, onToggleLite }) {
           options={options}
           onList={setList}
           onBack={() => go('action')}
+          payTarget={payTarget}
+          onPay={pay}
+          onClearPay={() => setPayTarget(null)}
         />
       )}
 

@@ -28,7 +28,7 @@ const GREY_R = [
   [1920, 918],
 ];
 
-export default function ActionScreen({ list, rows, banks, onDelete, onBack, onOpenList, startConfirm = false }) {
+export default function ActionScreen({ list, rows, banks, onDelete, onBack, onOpenList, onPay, startConfirm = false }) {
   const cfg = LISTS[list];
   const rowH = Math.max(86, cfg.rowH);
   const [sel, setSel] = useState(0);
@@ -108,15 +108,26 @@ export default function ActionScreen({ list, rows, banks, onDelete, onBack, onOp
 
       <div className="absolute bottom-18 left-[57.7%] max-md:left-24 max-md:right-24">
         <div className="flex flex-col gap-20">
-          {["Create", "Edit", "Delete"].map((b) => (
-            <button
-              key={b}
-              onClick={b === "Delete" ? () => setConfirm(true) : onOpenList}
-              className="flex h-63 w-223 items-center justify-center r-2 bg-paper fs-46 font-semibold text-btn transition-[background-color,color,transform] duration-120 ease-[var(--ease)] hover:bg-ink hover:text-white hover:translate-x-4 focus-visible:bg-ink focus-visible:text-white focus-visible:translate-x-4"
-            >
-              {b}
-            </button>
-          ))}
+          {(list === 2 ? ["Create", "Edit", "Pay", "Delete"] : ["Create", "Edit", "Delete"]).map((b) => {
+            // Tombol Pay hanya ada di daftar Ledger; nonaktif bila baris terpilih sudah lunas.
+            const payOff = b === "Pay" && (!rows[sel] || rows[sel].status === "Paid off");
+            return (
+              <button
+                key={b}
+                disabled={payOff}
+                onClick={
+                  b === "Delete"
+                    ? () => setConfirm(true)
+                    : b === "Pay"
+                      ? () => rows[sel] && onPay?.(rows[sel])
+                      : onOpenList
+                }
+                className={`flex h-63 w-223 items-center justify-center r-2 bg-paper fs-46 font-semibold text-btn transition-[background-color,color,transform] duration-120 ease-[var(--ease)] hover:bg-ink hover:text-white hover:translate-x-4 focus-visible:bg-ink focus-visible:text-white focus-visible:translate-x-4 ${payOff ? "opacity-40 pointer-events-none" : ""}`}
+              >
+                {b}
+              </button>
+            );
+          })}
         </div>
         <div className="mt-16 flex gap-15 text-ink">
           <svg className="anim-nudge mt-16 h-27 w-30 shrink-0" viewBox="0 0 30 27">

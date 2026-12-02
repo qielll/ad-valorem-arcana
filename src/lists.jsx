@@ -26,6 +26,8 @@ export const LISTS = [
     describe: (r) => [
       `${r.name} is ${r.type === 'in' ? 'income' : 'outcome'}`,
       `${r.amount} on ${r.date}, ${txStatus(r).toLowerCase()}`,
+      // Transaksi pembayaran ledger tidak bisa dihapus/diubah dari daftar ini.
+      ...(r.ledgerId ? ["Ledger payment — can't be deleted"] : []),
     ],
     // fields[i] edits grid column i: { key }, { key, select } (options from the backend), { choices } (fixed list),
     // { kind: true } (in/out select) or null (read-only).
