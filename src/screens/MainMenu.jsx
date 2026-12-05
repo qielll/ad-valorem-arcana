@@ -13,6 +13,10 @@ const TABS = [
   // Tab baru sejak pemisahan skema (fund & category): indeks mengikuti urutan LISTS.
   { label: 'Funds', word: 'FUND', list: 5 },
   { label: 'Categories', word: 'TAGS', list: 6 },
+  // Tab ke-8: rekonsiliasi Operational. Di-append di akhir supaya
+  // indeks 0-6 tidak bergerak; tab flex-1, jadi kedelapan tab
+  // menyusut rata (sekitar 185 lebar) dan tetap simetris.
+  { label: 'Operational', word: 'OPS', list: 7 },
 ]
 
 const BLUE_A = [[0, 0], [770, 0], [1045, 90], [975, 0], [1220, 0], [1365, 195], [1295, 437]]
