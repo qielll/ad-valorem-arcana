@@ -245,10 +245,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
       {/* Table: header stays put, body scrolls with a custom thumb */}
       <div className="absolute inset-x-0 bottom-0 top-145">
         <div ref={scrollRef} className="no-scrollbar h-full overflow-auto">
-        {/* minW (when a list sets it) makes the table wider than the 1920
-            canvas; the overflow-auto container above then scrolls
-            horizontally. Default 1920 keeps the other lists unchanged. */}
-        <div style={{ minWidth: `calc(var(--u) * ${cfg.minW ?? 1920})` }}>
+        <div className="min-w-1920">
           <div className={`sticky top-0 z-30 grid h-87 items-center bg-navy pl-24 pr-12 ${cfg.cols}`}>
             {cfg.headers.map(([label, cls], i) => (
               <span key={i} className={`whitespace-nowrap fs-48 font-bold ls-4 text-white ${cls}`}>
@@ -278,7 +275,14 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
                   className={`relative z-10 grid scroll-mt-110 cursor-default items-center ${cfg.cols} ${cfg.radius} transition-colors duration-150 ${
                     sel === i ? 'text-white' : 'text-deep'
                   }`}
-                  style={{ height: `calc(var(--u) * ${cfg.rowH})` }}
+                  // Wrap lists (Operational only): minHeight, not fixed
+                  // height, so a 2-line cell can grow the row; short rows
+                  // do not stretch. All other lists keep fixed height.
+                  style={
+                    cfg.wrap
+                      ? { minHeight: `calc(var(--u) * ${cfg.rowH})` }
+                      : { height: `calc(var(--u) * ${cfg.rowH})` }
+                  }
                 >
                   {isEditing ? (
                     <EditCells
@@ -337,33 +341,8 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
             />
           </div>
         )}
-
-        {/* Horizontal-scroll hint, only for lists wider than the canvas
-            (cfg.minW). The container keeps no-scrollbar so the custom
-            vertical rail stays clean; these buttons let a mouse user
-            scroll left/right (trackpad swipe / shift+wheel also work). */}
-        {cfg.minW && (
-          <div className="absolute bottom-20 right-40 z-40 flex items-center gap-12">
-            <span className="whitespace-nowrap fs-30 font-bold text-navy">Scroll sideways</span>
-            <button
-              onClick={() => scrollRef.current?.scrollBy({ left: -400, behavior: 'smooth' })}
-              aria-label="Scroll left"
-              title="Scroll left"
-              className="flex h-56 w-56 items-center justify-center r-6 bg-navy fs-36 font-bold text-white transition-transform duration-120 ease-[var(--ease)] hover:scale-105 active:scale-95"
-            >
-              ←
-            </button>
-            <button
-              onClick={() => scrollRef.current?.scrollBy({ left: 400, behavior: 'smooth' })}
-              aria-label="Scroll right"
-              title="Scroll right"
-              className="flex h-56 w-56 items-center justify-center r-6 bg-navy fs-36 font-bold text-white transition-transform duration-120 ease-[var(--ease)] hover:scale-105 active:scale-95"
-            >
-              →
-            </button>
-          </div>
-        )}
       </div>
     </div>
   )
 }
+
