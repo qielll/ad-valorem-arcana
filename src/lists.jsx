@@ -220,11 +220,17 @@ export const LISTS = [
     // Planned Row is 560fr, not 320fr: "Operational Week 1 Day 1" did
     // not fit single-line even in the old 420fr wrap column, so 320fr
     // would overlap again. 2164fr total is over the 1920 canvas, so
-    // this list scrolls sideways (minW 2400, ListScreen shows a
+    // this list scrolls sideways (minW 2500, ListScreen shows a
     // "Scroll sideways" hint).
+    // Column gap (2026-12-05): the row/header grids had no column gap,
+    // so "1 Dec 2026" (~221 wide) touched the next cell in its 220fr
+    // track. colGap 'gap-x-24' adds 24 between columns: 2164fr + 7*24
+    // gaps = 2332, + header padding 36 = 2368, + rows padding 58 = 2390,
+    // so minW 2500 leaves ~110 slack and widens the fr tracks slightly.
     title: 'Operational',
     cols: 'grid-cols-[220fr_560fr_200fr_220fr_200fr_280fr_200fr_284fr]',
-    minW: 2400,
+    colGap: 'gap-x-24',
+    minW: 2500,
     headers: [
       ['Date', 'pl-30'],
       ['Planned Row', C],
