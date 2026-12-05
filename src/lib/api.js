@@ -212,6 +212,57 @@ async function fetchLedger() {
     })
 }
 
+/* ---------- operational settlement ---------- */
+
+// Reconciliation layer for planned Operational transactions. One
+// settlement per planned row (transaction_id unique in the DB).
+// The settlement never inserts a second transaction row, except the
+// ledger borrow transaction when the overspend was borrowed from
+// Saving Funds (exactly as saveLedger does today).
+async function fetchOperationalSettlements() {
+  const [sets, funds] = await Promise.all([
+    supabase
+      .from('operational_settlement')
+      .select(
+        'id, transaction_id, planned_amount, actual_amount, fund_amount, cash_amount, saved_amount, cash_source, borrowed_fund_id, borrowed_amount, repaid_amount, repayment_status, ledger_id, status, settled_at, transaction:transaction_id(id, transaction_name, amount, transaction_date, transaction_status)',
+      )
+      .order('created_at', { ascending: false }),
+    supabase.from('fund').select('id, fund_name'),
+  ])
+  check(sets.error)
+  check(funds.error)
+  const fundName = new Map((funds.data ?? []).map((f) => [f.id, f.fund_name]))
+  return (sets.data ?? [])
+    .filter((s) => s.transaction)
+    .map((s) => {
+      const planned = Number(s.planned_amount)
+      const actual = Number(s.actual_amount)
+      const borrowed = Number(s.borrowed_amount)
+      const paid = Number(s.repaid_amount)
+      return {
+        id: s.id,
+        txId: s.transaction_id,
+        name: s.transaction.transaction_name,
+        date: fmtDate(s.transaction.transaction_date),
+        planned: fmtNum(planned),
+        actual: fmtNum(actual),
+        fund: fmtNum(s.fund_amount),
+        cash: fmtNum(s.cash_amount),
+        saved: fmtNum(s.saved_amount),
+        borrowed: fmtNum(borrowed),
+        borrowedFund: s.borrowed_fund_id ? (fundName.get(s.borrowed_fund_id) ?? '') : '',
+        cashSource: s.cash_source,
+        paid: fmtNum(paid),
+        unpaid: fmtNum(Math.max(0, borrowed - paid)),
+        repaymentStatus: s.repayment_status,
+        ledgerId: s.ledger_id ?? null,
+        status:
+          { pending: 'Pending', partial: 'Partial', reconciled: 'Reconciled' }[s.status] ?? s.status,
+        statusValue: s.status,
+      }
+    })
+}
+
 /* ---------- alokasi ---------- */
 
 async function fetchAllocations() {
@@ -253,7 +304,7 @@ export async function fetchBanks() {
   return Object.fromEntries((data ?? []).map((b) => [b.bank, Number(b.balance)]))
 }
 
-/** Ketujuh daftar, urutannya sama dengan LISTS di lists.jsx. */
+/** Kedelapan daftar, urutannya sama dengan LISTS di lists.jsx. */
 export async function fetchAll() {
   return Promise.all([
     fetchTransactions(),
@@ -263,6 +314,7 @@ export async function fetchAll() {
     fetchAllocations(),
     fetchFunds(),
     fetchCategories(),
+    fetchOperationalSettlements(),
   ])
 }
 
@@ -483,6 +535,245 @@ export async function payLedger(ledgerRow, draft, ctx) {
   return t.data.id
 }
 
+/* ---------- operational settlement ---------- */
+
+// Settle one planned Operational transaction. Draft (from the generic
+// editor, list 7): { date, name, actual, borrowedFund, cashSource, paid }.
+// `name` is the planned row's name; names are unique across the
+// Operational planned rows (Week/Day), matching how saveTransaction
+// resolves an account/fund by name. The planned row is looked up
+// from the database here, not trusted from the UI.
+export async function settleOperational(draft, ctx) {
+  const plannedName = text(draft.name)
+  need(plannedName, 'Pick a planned Operational row first.')
+  const actual = parseNum(draft.actual)
+  need(actual !== null && actual > 0, 'Actual amount must be a number greater than 0.')
+  const cashSource = text(draft.cashSource) || 'cash_income'
+  need(
+    ['cash_income', 'borrowed_saving', 'borrowed_fund'].includes(cashSource),
+    'Cash source must be cash_income, borrowed_saving or borrowed_fund.',
+  )
+  const date = parseDate(draft.date) ?? null
+
+  const found = await supabase
+    .from('transaction')
+    .select('id, transaction_name, amount, transaction_date, transaction_status, fund:fund_id(id, fund_name)')
+    .eq('transaction_name', plannedName)
+    .eq('transaction_status', 'planned')
+    .limit(10)
+  check(found.error)
+  const tx = (found.data ?? []).find((t) => t.fund?.fund_name === 'Operational Funds')
+  need(tx, 'Planned Operational row not found (it may already be settled).')
+  const planned = Number(tx.amount)
+  const fundAmount = Math.min(actual, planned)
+  const saved = Math.max(0, planned - actual)
+  const overspend = Math.max(0, actual - planned)
+  const cashAmount = cashSource === 'cash_income' ? overspend : 0
+  const borrowedAmount = cashSource === 'cash_income' ? 0 : overspend
+
+  let borrowedFund = null
+  if (borrowedAmount > 0) {
+    const fundName = text(draft.borrowedFund)
+    borrowedFund = fundName
+      ? (ctx.funds ?? []).find((f) => f.name === fundName)
+      : (ctx.funds ?? []).find((f) =>
+          cashSource === 'borrowed_saving' ? f.isLedgerSource : f.name === 'Pocket Funds',
+        )
+    need(borrowedFund, 'Pick the fund the overspend was borrowed from.')
+    if (cashSource === 'borrowed_saving') {
+      need(borrowedFund.isLedgerSource, 'Borrowed (Saving) must be the ledger-source fund.')
+    } else if (cashSource === 'borrowed_fund') {
+      need(!borrowedFund.isLedgerSource, 'Borrowed (Fund) must not be the ledger-source fund; use Borrowed (Saving) for Saving Funds.')
+    }
+  }
+
+  // Flip the planned row to completed at the fund amount only.
+  // The overspend is recorded on the settlement, not by inflating
+  // this transaction — otherwise fund_balance would double-count it.
+  const flipped = await supabase
+    .from('transaction')
+    .update({ amount: fundAmount, transaction_status: 'completed' })
+    .eq('id', tx.id)
+    .eq('transaction_status', 'planned')
+    .select('id')
+    .single()
+  check(flipped.error)
+
+  let ledgerId = null
+  let borrowTxId = null
+  try {
+    if (cashSource === 'borrowed_saving' && borrowedAmount > 0) {
+      // Ledger borrow, exactly as saveLedger does: a completed
+      // transaction from the ledger-source fund + a ledger row.
+      const borrowDate = date ?? tx.transaction_date
+      const bt = await supabase
+        .from('transaction')
+        .insert({
+          transaction_name: `Borrow: ${tx.transaction_name}`,
+          category_id: await ensureCategoryId('Ledger'),
+          amount: borrowedAmount,
+          transaction_date: borrowDate,
+          transaction_status: 'completed',
+          account_id: null,
+          fund_id: borrowedFund.id,
+          periode_id: await periodIdFor(borrowDate),
+        })
+        .select('id')
+        .single()
+      check(bt.error)
+      borrowTxId = bt.data.id
+      const lg = await supabase
+        .from('ledger')
+        .insert({ transaction_id: borrowTxId, repaid_amount: 0, repayment_status: 'pending' })
+        .select('id')
+        .single()
+      if (lg.error) {
+        await supabase.from('transaction').delete().eq('id', borrowTxId)
+        check(lg.error)
+      }
+      ledgerId = lg.data.id
+    }
+
+    const ins = await supabase
+      .from('operational_settlement')
+      .insert({
+        transaction_id: tx.id,
+        planned_amount: planned,
+        actual_amount: actual,
+        fund_amount: fundAmount,
+        cash_amount: cashAmount,
+        saved_amount: saved,
+        cash_source: cashSource,
+        borrowed_fund_id: borrowedFund?.id ?? null,
+        borrowed_amount: borrowedAmount,
+        repaid_amount: 0,
+        repayment_status: borrowedAmount > 0 ? 'pending' : 'paid',
+        ledger_id: ledgerId,
+        status: borrowedAmount > 0 ? 'partial' : 'reconciled',
+        settled_at: new Date().toISOString(),
+      })
+      .select('id')
+      .single()
+    check(ins.error)
+    return ins.data.id
+  } catch (e) {
+    // Roll back the flip and any ledger borrow, like payLedger does.
+    if (ledgerId) await supabase.from('ledger').delete().eq('id', ledgerId)
+    if (borrowTxId) await supabase.from('transaction').delete().eq('id', borrowTxId)
+    await supabase
+      .from('transaction')
+      .update({ amount: planned, transaction_status: 'planned' })
+      .eq('id', tx.id)
+    throw e
+  }
+}
+
+// Repay a settlement's borrow. `draft` is either the PayLedgerForm
+// shape { fund, amount, date } or the generic-editor shape
+// { paid, date } where paid is the new total repaid amount.
+export async function repayOperationalSettlement(settlementRow, draft, ctx) {
+  const borrowed = parseNum(settlementRow.borrowed) ?? 0
+  need(borrowed > 0, 'This settlement has nothing borrowed to repay.')
+  const oldPaid = parseNum(settlementRow.paid) ?? 0
+  const delta = draft.amount
+    ? parseNum(draft.amount)
+    : parseNum(draft.paid) !== null
+      ? parseNum(draft.paid) - oldPaid
+      : null
+  need(delta !== null && delta > 0, 'Repayment amount must be a number greater than 0.')
+  const date = parseDate(draft.date) ?? null
+  need(date, 'Date must look like 28 Oct 2026 or 2026-10-28.')
+
+  // Re-read from the database so the guard uses fresh numbers.
+  const fresh = await supabase
+    .from('operational_settlement')
+    .select('id, borrowed_amount, repaid_amount, repayment_status, ledger_id, cash_source, transaction:transaction_id(transaction_name)')
+    .eq('id', settlementRow.id)
+    .single()
+  check(fresh.error)
+  const freshBorrowed = Number(fresh.data.borrowed_amount)
+  const freshPaid = Number(fresh.data.repaid_amount)
+  need(freshBorrowed > 0, 'This settlement has nothing borrowed to repay.')
+  need(
+    freshPaid + delta <= freshBorrowed,
+    `Repayment exceeds the unpaid remainder (${fmtNum(freshBorrowed - freshPaid)} left).`,
+  )
+  const payingFundName = text(draft.fund) || 'Operational Funds'
+  const payingFund = (ctx.funds ?? []).find((f) => f.name === payingFundName)
+  need(payingFund, 'Pick the paying fund first.')
+
+  if (fresh.data.ledger_id) {
+    // Borrowed from Saving Funds: delegate to the existing ledger flow.
+    await payLedger(
+      { id: fresh.data.ledger_id, unpaid: fmtNum(freshBorrowed - freshPaid) },
+      { fund: payingFund.name, amount: String(delta), date: draft.date },
+      ctx,
+    )
+  } else {
+    // Borrowed from a non-ledger fund (e.g. Pocket Funds): no ledger
+    // row exists, so the repayment is a completed transaction from
+    // the paying fund, same shape as payLedger's payment transaction
+    // minus ledger_id. Limitation: fund_balance.repaid only sums
+    // ledger rows, so the borrowed fund's displayed balance does not
+    // auto-restore here — the settlement's repaid_amount is the
+    // source of truth for this repayment.
+    const t = await supabase
+      .from('transaction')
+      .insert({
+        transaction_name: `Repay: ${fresh.data.transaction?.transaction_name ?? settlementRow.name ?? 'Operational'}`,
+        category_id: await ensureCategoryId('Ledger'),
+        amount: delta,
+        transaction_date: date,
+        transaction_status: 'completed',
+        is_planned: false,
+        account_id: null,
+        fund_id: payingFund.id,
+        periode_id: await periodIdFor(date),
+        ledger_id: null,
+      })
+      .select('id')
+      .single()
+    check(t.error)
+    const upd = await supabase
+      .from('operational_settlement')
+      .update({
+        repaid_amount: freshPaid + delta,
+        repayment_status: freshPaid + delta >= freshBorrowed ? 'paid' : 'partial',
+        status: freshPaid + delta >= freshBorrowed ? 'reconciled' : 'partial',
+      })
+      .eq('id', settlementRow.id)
+    if (upd.error) {
+      await supabase.from('transaction').delete().eq('id', t.data.id)
+      check(upd.error)
+    }
+    return t.data.id
+  }
+
+  const newPaid = freshPaid + delta
+  const upd = await supabase
+    .from('operational_settlement')
+    .update({
+      repaid_amount: newPaid,
+      repayment_status: newPaid >= freshBorrowed ? 'paid' : 'partial',
+      status: newPaid >= freshBorrowed ? 'reconciled' : 'partial',
+    })
+    .eq('id', settlementRow.id)
+  check(upd.error)
+  return settlementRow.id
+}
+
+async function saveOperationalSettlement(draft, original, ctx) {
+  if (!original) return settleOperational(draft, ctx)
+  // Settlements are audit records: only the Paid total may change,
+  // and only via a repayment. Any other edit is rejected.
+  const oldPaid = parseNum(original.paid) ?? 0
+  const newPaid = parseNum(draft.paid)
+  if (newPaid !== null && newPaid !== oldPaid) {
+    return repayOperationalSettlement(original, draft, ctx)
+  }
+  throw new Error("Settlements cannot be edited after creation. Repay the borrowed amount by editing Paid, or delete and re-settle.")
+}
+
 async function savePeriod(d, id) {
   const p = parsePeriod(d.name)
   need(p, 'Name must look like October 2026.')
@@ -524,12 +815,13 @@ export async function saveRow(list, draft, original, ctx) {
   if (list === 4) return saveAllocation(draft, ctx, id)
   if (list === 5) return saveFund(draft, ctx, id)
   if (list === 6) return saveCategory(draft, original, id)
+  if (list === 7) return saveOperationalSettlement(draft, original, ctx)
   return savePeriod(draft, id)
 }
 
 /* ---------- penghapusan ---------- */
 
-const TABLES = ['transaction', 'account', 'ledger', 'periode', 'allocation', 'fund', 'category']
+const TABLES = ['transaction', 'account', 'ledger', 'periode', 'allocation', 'fund', 'category', 'operational_settlement']
 
 export async function removeRow(list, row) {
   // Keputusan user 2026-12-02: transaksi pembayaran ledger TIDAK boleh dihapus —
@@ -538,6 +830,26 @@ export async function removeRow(list, row) {
     !(list === 0 && row?.ledgerId),
     "This transaction is a ledger payment and can't be deleted. To change it, adjust the Paid amount on the Ledger tab.",
   )
+  if (list === 7) {
+    // Deleting a settlement rolls its planned row back to planned at
+    // the planned amount. A settlement with repayments or a ledger
+    // borrow cannot be deleted this way — repayments live in ledger /
+    // transaction rows that must not be orphaned.
+    const paid = parseNum(row?.paid) ?? 0
+    need(
+      paid <= 0 && !row?.ledgerId,
+      "This settlement has repayments or a ledger borrow and can't be deleted. Repay it first, or correct it with a new settlement.",
+    )
+    const planned = parseNum(row?.planned)
+    if (row?.txId && planned !== null) {
+      const back = await supabase
+        .from('transaction')
+        .update({ amount: planned, transaction_status: 'planned' })
+        .eq('id', row.txId)
+        .eq('transaction_status', 'completed')
+      check(back.error)
+    }
+  }
   const { error } = await supabase.from(TABLES[list]).delete().eq('id', row.id)
   check(error)
 }

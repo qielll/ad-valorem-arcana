@@ -4,7 +4,7 @@ import ListScreen from './screens/ListScreen.jsx'
 import ActionScreen from './screens/ActionScreen.jsx'
 import Login from './screens/Login.jsx'
 import { FloppyLoader } from './components/Floppy.jsx'
-import { fetchAll, fetchBanks, payLedger, removeRow, saveRow } from './lib/api.js'
+import { fetchAll, fetchBanks, payLedger, removeRow, repayOperationalSettlement, saveRow } from './lib/api.js'
 import { isConfigured, supabase } from './lib/supabase.js'
 import { useSession } from './hooks/useSession.js'
 
@@ -48,7 +48,7 @@ function Main({ lite, onToggleLite }) {
       setBanks(b)
     } catch (e) {
       setNotice(message(e))
-      setStore((s) => s ?? [[], [], [], [], [], [], []])
+      setStore((s) => s ?? [[], [], [], [], [], [], [], []])
     }
   }, [])
 
@@ -60,6 +60,11 @@ function Main({ lite, onToggleLite }) {
   const accounts = store?.[1] ?? []
   const funds = store?.[5] ?? []
   const categories = store?.[6] ?? []
+  // Planned Operational rows that can still be settled (list 7 picker).
+  // Indices 1/5/6 are unchanged: the 8th list is appended at index 7.
+  const plannedOperational = (store?.[0] ?? [])
+    .filter((r) => r.status === 'planned' && r.account === 'Operational Funds')
+    .map((r) => r.name)
   const options = {
     // Sumber uang untuk transaksi: saluran (account) non-sistem + semua dana (fund).
     // Akun sistem (bunga & biaya admin) diisi job bulanan, jadi tidak ditawarkan untuk entri baru.
@@ -68,6 +73,7 @@ function Main({ lite, onToggleLite }) {
     fund: funds.map((f) => f.name),
     bank: ['Savings', 'Spending'],
     category: categories.filter((c) => !c.system).map((c) => c.name),
+    plannedOperational,
   }
 
   // ListScreen keeps an unsaved draft row locally; this only touches the local copy.
@@ -80,8 +86,17 @@ function Main({ lite, onToggleLite }) {
   }
 
   // Pay Ledger: ListScreen menangkap error-nya ke pill error, sama seperti save.
+  // List 7 (Operational) branches to the settlement repayment. Note the
+  // limitation: ActionScreen only shows a Pay button for the Ledger
+  // list (list 2), so this branch is wired for that future button;
+  // today a settlement repayment is done by editing Paid on the
+  // Operational list, which goes through saveRow -> repayOperationalSettlement.
   const pay = async (ledgerRow, draft) => {
-    await payLedger(ledgerRow, draft, { accounts, funds, categories })
+    if (list === 7) {
+      await repayOperationalSettlement(ledgerRow, draft, { accounts, funds, categories })
+    } else {
+      await payLedger(ledgerRow, draft, { accounts, funds, categories })
+    }
     await reload()
   }
 

@@ -207,4 +207,61 @@ export const LISTS = [
       </>
     ),
   },
+  {
+    // Operational settlement (tabel operational_settlement): rekonsiliasi
+    // satu baris planned Operational terhadap yang benar-benar terjadi.
+    // Bukan daftar transaksi kedua — settling hanya membalik baris
+    // planned yang dipilih ke completed sebesar fund_amount dan menulis
+    // satu baris settlement. Baris yang sudah reconciled tidak bisa
+    // diedit; yang bisa berubah hanya Paid, lewat repayOperationalSettlement.
+    // Kolom Planned ditampilkan bersama nama baris planned; Borrowed
+    // menampilkan nominal + nama fund peminjam.
+    title: 'Operational',
+    cols: 'grid-cols-[220fr_420fr_220fr_300fr_240fr_200fr_284fr]',
+    headers: [['Date', 'pl-30'], ['Planned Row', C], ['Actual', C], ['Borrowed', C], ['Source', C], ['Paid', C], ['Status', C]],
+    rowH: 64,
+    radius: 'r-6',
+    gap: 'gap-6',
+    describe: (r) => [
+      `${r.name} planned ${r.planned}, actual ${r.actual}`,
+      r.borrowed !== '0'
+        ? `${r.borrowed} borrowed from ${r.borrowedFund || 'a fund'}, ${r.paid} repaid`
+        : `saved ${r.saved}`,
+    ],
+    fields: [
+      { key: 'date' },
+      { key: 'name', select: 'plannedOperational' },
+      { key: 'actual' },
+      { key: 'borrowedFund', select: 'fund', optional: true },
+      {
+        key: 'cashSource',
+        choices: [
+          ['cash_income', 'Cash income'],
+          ['borrowed_saving', 'Borrowed (Saving)'],
+          ['borrowed_fund', 'Borrowed (Fund)'],
+        ],
+      },
+      { key: 'paid' },
+      null,
+    ],
+    blank: { name: '', date: '', actual: '', borrowedFund: '', cashSource: 'cash_income', paid: '0' },
+    defaults: () => ({ date: fmtDate(todayISO()), cashSource: 'cash_income', paid: '0' }),
+    render: (r) => (
+      <>
+        <span className={`${T} pl-26`}>{r.date}</span>
+        <span className={`${T} ${C}`}>
+          {r.name} — {r.planned}
+        </span>
+        <span className={`${T} ${C}`}>{r.actual}</span>
+        <span className={`${T} ${C}`}>
+          {r.borrowed !== '0' ? `${r.borrowed} · ${r.borrowedFund}` : '—'}
+        </span>
+        <span className={`${M}`}>
+          {{ cash_income: 'Cash', borrowed_saving: 'Saving', borrowed_fund: 'Fund' }[r.cashSource] ?? r.cashSource}
+        </span>
+        <span className={`${T} ${C}`}>{r.paid}</span>
+        <span className={`${T} ${C}`}>{r.status}</span>
+      </>
+    ),
+  },
 ]
