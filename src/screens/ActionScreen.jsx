@@ -83,7 +83,11 @@ export default function ActionScreen({ list, rows, banks, onDelete, onBack, onOp
           style={rail.height < 99.9 ? { top: `${rail.top}%`, height: `${Math.max(12, rail.height)}%` } : { top: "calc(var(--u) * 13)", height: "calc(var(--u) * 47)" }}
         />
         <div ref={scrollRef} className="no-scrollbar h-full overflow-auto">
-          <div className="relative min-w-1787">
+          {/* Wide lists (Operational, minW set): same min-width + horizontal
+              scroll as ListScreen, so Paid/Status go off to the right instead
+              of being squeezed into this 1787-wide area. Lists without minW
+              keep the old min-w-1787 behaviour exactly. */}
+          <div className="relative" style={{ minWidth: `calc(var(--u) * ${cfg.minW ?? 1787})` }}>
             <div className="relative flex flex-col gap-13 pt-13" ref={rowsRef}>
               <div className="cursor r-4 bg-ink" aria-hidden="true" />
               {rows.map((r, i) => (
@@ -93,7 +97,7 @@ export default function ActionScreen({ list, rows, banks, onDelete, onBack, onOp
                   onMouseEnter={() => setSel(i)}
                   onClick={() => setSel(i)}
                   onDoubleClick={onOpenList}
-                  className={`relative z-10 grid cursor-default items-center r-4 pl-81 transition-colors duration-150 ${cfg.cols} ${sel === i ? "text-paper2" : "text-ink"}`}
+                  className={`relative z-10 grid cursor-default items-center r-4 pl-81 transition-colors duration-150 ${cfg.cols} ${cfg.colGap ?? ''} ${sel === i ? "text-paper2" : "text-ink"}`}
                   style={{ height: `calc(var(--u) * ${rowH})` }}
                 >
                   {cfg.render(r)}
