@@ -245,7 +245,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
       {/* Table: header stays put, body scrolls with a custom thumb */}
       <div className="absolute inset-x-0 bottom-0 top-145">
         <div ref={scrollRef} className="no-scrollbar h-full overflow-auto">
-        <div className="min-w-1920">
+        <div style={{ minWidth: `calc(var(--u) * ${cfg.minW ?? 1920})` }}>
           <div className={`sticky top-0 z-30 grid h-87 items-center bg-navy pl-24 pr-12 ${cfg.cols}`}>
             {cfg.headers.map(([label, cls], i) => (
               <span key={i} className={`whitespace-nowrap fs-48 font-bold ls-4 text-white ${cls}`}>
@@ -275,14 +275,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
                   className={`relative z-10 grid scroll-mt-110 cursor-default items-center ${cfg.cols} ${cfg.radius} transition-colors duration-150 ${
                     sel === i ? 'text-white' : 'text-deep'
                   }`}
-                  // Wrap lists (Operational only): minHeight, not fixed
-                  // height, so a 2-line cell can grow the row; short rows
-                  // do not stretch. All other lists keep fixed height.
-                  style={
-                    cfg.wrap
-                      ? { minHeight: `calc(var(--u) * ${cfg.rowH})` }
-                      : { height: `calc(var(--u) * ${cfg.rowH})` }
-                  }
+                  style={{ height: `calc(var(--u) * ${cfg.rowH})` }}
                 >
                   {isEditing ? (
                     <EditCells
@@ -339,6 +332,31 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
               className="absolute left-3 w-10 bg-navy transition-all duration-75 ease-[var(--ease)]"
               style={{ top: `${rail.top}%`, height: `${Math.max(12, rail.height)}%` }}
             />
+          </div>
+        )}
+
+        {/* Wide lists (Operational, minW set): the container hides its
+            native scrollbars, so show a sideways-scroll hint instead.
+            Trackpad swipe and Shift+wheel scroll the same container. */}
+        {cfg.minW && (
+          <div className="absolute bottom-16 right-40 z-40 flex items-center gap-12">
+            <span className="fs-28 font-semibold text-deep">Scroll sideways</span>
+            <button
+              aria-label="Scroll left"
+              title="Scroll left"
+              onClick={() => scrollRef.current?.scrollBy({ left: -400, behavior: 'smooth' })}
+              className="flex h-56 w-56 items-center justify-center r-8 bg-navy fs-36 font-bold text-white transition-transform duration-120 ease-[var(--ease)] hover:scale-110 active:scale-90"
+            >
+              ←
+            </button>
+            <button
+              aria-label="Scroll right"
+              title="Scroll right"
+              onClick={() => scrollRef.current?.scrollBy({ left: 400, behavior: 'smooth' })}
+              className="flex h-56 w-56 items-center justify-center r-8 bg-navy fs-36 font-bold text-white transition-transform duration-120 ease-[var(--ease)] hover:scale-110 active:scale-90"
+            >
+              →
+            </button>
           </div>
         )}
       </div>
