@@ -214,20 +214,28 @@ export const LISTS = [
     // planned yang dipilih ke completed sebesar fund_amount dan menulis
     // satu baris settlement. Baris yang sudah reconciled tidak bisa
     // diedit; yang bisa berubah hanya Paid, lewat repayOperationalSettlement.
-    // Kolom Planned ditampilkan bersama nama baris planned; Borrowed
-    // menampilkan nominal + nama fund peminjam.
+    // 8 columns, all single-line (rowH 64 again, wrap reverted): the
+    // planned amount has its own column, Borrowed keeps only the number,
+    // and Source shows the lender fund (Pocket Funds / Saving Funds).
+    // Planned Row is 560fr, not 320fr: "Operational Week 1 Day 1" did
+    // not fit single-line even in the old 420fr wrap column, so 320fr
+    // would overlap again. 2164fr total is over the 1920 canvas, so
+    // this list scrolls sideways (minW 2400, ListScreen shows a
+    // "Scroll sideways" hint).
     title: 'Operational',
-    // Word wrap, Operational only: the long planned-row / borrowed-fund
-    // cells wrap to 2 lines instead of overflowing on one line (PR #2's
-    // horizontal-scroll fix, 2300fr + minW 2400, is reverted by this
-    // change). Original 1884fr columns fit the 1920 canvas again.
-    // rowH 128 = room for 2 lines at fs-46 / lh-52; ListScreen uses
-    // minHeight for wrap lists, so a row can grow past 128 if a name
-    // itself wraps, and useCursor follows offsetHeight.
-    cols: 'grid-cols-[220fr_420fr_220fr_300fr_240fr_200fr_284fr]',
-    wrap: true,
-    headers: [['Date', 'pl-30'], ['Planned Row', C], ['Actual', C], ['Borrowed', C], ['Source', C], ['Paid', C], ['Status', C]],
-    rowH: 128,
+    cols: 'grid-cols-[220fr_560fr_200fr_220fr_200fr_280fr_200fr_284fr]',
+    minW: 2400,
+    headers: [
+      ['Date', 'pl-30'],
+      ['Planned Row', C],
+      ['Planned', C],
+      ['Actual', C],
+      ['Borrowed', C],
+      ['Source', C],
+      ['Paid', C],
+      ['Status', C],
+    ],
+    rowH: 64,
     radius: 'r-6',
     gap: 'gap-6',
     describe: (r) => [
@@ -236,9 +244,17 @@ export const LISTS = [
         ? `${r.borrowed} borrowed from ${r.borrowedFund || 'a fund'}, ${r.paid} repaid`
         : `saved ${r.saved}`,
     ],
+    // fields[i] edits grid column i. Planned and Borrowed are null
+    // (read-only): Planned comes from the linked planned row, and the
+    // borrowed amount is derived in settleOperational as
+    // max(0, actual − planned) — the user never types it. The Borrowed
+    // column's editor picks the lender fund (borrowedFund); the Source
+    // column's editor picks the cash source (cashSource). Both keys are
+    // needed by settleOperational, so both stay editable here.
     fields: [
       { key: 'date' },
       { key: 'name', select: 'plannedOperational' },
+      null,
       { key: 'actual' },
       { key: 'borrowedFund', select: 'fund', optional: true },
       {
@@ -257,26 +273,17 @@ export const LISTS = [
     render: (r) => (
       <>
         <span className={`${T} pl-26`}>{r.date}</span>
-        {/* Wrapping cells: w-full + text-center so the text wraps at the
-            track edge (justify-self-center would shrink-to-fit and never
-            wrap). Name on line 1, planned amount on line 2. */}
-        <span className="flex w-full flex-col items-center justify-center text-center fs-46 font-semibold ls-3 lh-52">
-          <span className="block break-words">{r.name}</span>
-          <span className="block whitespace-nowrap">— {r.planned}</span>
-        </span>
+        <span className={`${T} ${C}`}>{r.name}</span>
+        <span className={`${T} ${C}`}>{r.planned}</span>
         <span className={`${T} ${C}`}>{r.actual}</span>
-        <span className="flex w-full flex-col items-center justify-center text-center fs-46 font-semibold ls-3 lh-52">
-          {r.borrowed !== '0' ? (
-            <>
-              <span className="block whitespace-nowrap">{r.borrowed}</span>
-              <span className="block whitespace-nowrap">· {r.borrowedFund}</span>
-            </>
-          ) : (
-            '—'
-          )}
-        </span>
+        <span className={`${T} ${C}`}>{r.borrowed !== '0' ? r.borrowed : '—'}</span>
         <span className={`${M}`}>
-          {{ cash_income: 'Cash', borrowed_saving: 'Saving', borrowed_fund: 'Fund' }[r.cashSource] ?? r.cashSource}
+          {r.borrowedFund ||
+            (r.cashSource === 'cash_income'
+              ? 'Cash'
+              : r.cashSource === 'borrowed_saving'
+                ? 'Saving Funds'
+                : 'Fund')}
         </span>
         <span className={`${T} ${C}`}>{r.paid}</span>
         <span className={`${T} ${C}`}>{r.status}</span>
