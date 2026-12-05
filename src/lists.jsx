@@ -217,7 +217,12 @@ export const LISTS = [
     // Kolom Planned ditampilkan bersama nama baris planned; Borrowed
     // menampilkan nominal + nama fund peminjam.
     title: 'Operational',
-    cols: 'grid-cols-[220fr_420fr_220fr_300fr_240fr_200fr_284fr]',
+    // Wide table: 2300fr total, so long planned-row / borrowed-fund cells
+    // fit on one line. minW makes ListScreen render the table wider than
+    // the 1920 canvas and scroll horizontally instead of overlapping.
+    // 2300 + pl-24 + pr-34 = 2358 < minW 2400.
+    cols: 'grid-cols-[280fr_560fr_240fr_420fr_280fr_220fr_300fr]',
+    minW: 2400,
     headers: [['Date', 'pl-30'], ['Planned Row', C], ['Actual', C], ['Borrowed', C], ['Source', C], ['Paid', C], ['Status', C]],
     rowH: 64,
     radius: 'r-6',
