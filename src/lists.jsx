@@ -217,14 +217,17 @@ export const LISTS = [
     // Kolom Planned ditampilkan bersama nama baris planned; Borrowed
     // menampilkan nominal + nama fund peminjam.
     title: 'Operational',
-    // Wide table: 2300fr total, so long planned-row / borrowed-fund cells
-    // fit on one line. minW makes ListScreen render the table wider than
-    // the 1920 canvas and scroll horizontally instead of overlapping.
-    // 2300 + pl-24 + pr-34 = 2358 < minW 2400.
-    cols: 'grid-cols-[280fr_560fr_240fr_420fr_280fr_220fr_300fr]',
-    minW: 2400,
+    // Word wrap, Operational only: the long planned-row / borrowed-fund
+    // cells wrap to 2 lines instead of overflowing on one line (PR #2's
+    // horizontal-scroll fix, 2300fr + minW 2400, is reverted by this
+    // change). Original 1884fr columns fit the 1920 canvas again.
+    // rowH 128 = room for 2 lines at fs-46 / lh-52; ListScreen uses
+    // minHeight for wrap lists, so a row can grow past 128 if a name
+    // itself wraps, and useCursor follows offsetHeight.
+    cols: 'grid-cols-[220fr_420fr_220fr_300fr_240fr_200fr_284fr]',
+    wrap: true,
     headers: [['Date', 'pl-30'], ['Planned Row', C], ['Actual', C], ['Borrowed', C], ['Source', C], ['Paid', C], ['Status', C]],
-    rowH: 64,
+    rowH: 128,
     radius: 'r-6',
     gap: 'gap-6',
     describe: (r) => [
@@ -254,12 +257,23 @@ export const LISTS = [
     render: (r) => (
       <>
         <span className={`${T} pl-26`}>{r.date}</span>
-        <span className={`${T} ${C}`}>
-          {r.name} — {r.planned}
+        {/* Wrapping cells: w-full + text-center so the text wraps at the
+            track edge (justify-self-center would shrink-to-fit and never
+            wrap). Name on line 1, planned amount on line 2. */}
+        <span className="flex w-full flex-col items-center justify-center text-center fs-46 font-semibold ls-3 lh-52">
+          <span className="block break-words">{r.name}</span>
+          <span className="block whitespace-nowrap">— {r.planned}</span>
         </span>
         <span className={`${T} ${C}`}>{r.actual}</span>
-        <span className={`${T} ${C}`}>
-          {r.borrowed !== '0' ? `${r.borrowed} · ${r.borrowedFund}` : '—'}
+        <span className="flex w-full flex-col items-center justify-center text-center fs-46 font-semibold ls-3 lh-52">
+          {r.borrowed !== '0' ? (
+            <>
+              <span className="block whitespace-nowrap">{r.borrowed}</span>
+              <span className="block whitespace-nowrap">· {r.borrowedFund}</span>
+            </>
+          ) : (
+            '—'
+          )}
         </span>
         <span className={`${M}`}>
           {{ cash_income: 'Cash', borrowed_saving: 'Saving', borrowed_fund: 'Fund' }[r.cashSource] ?? r.cashSource}
@@ -270,3 +284,4 @@ export const LISTS = [
     ),
   },
 ]
+
