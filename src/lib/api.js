@@ -602,9 +602,14 @@ export async function settleOperational(draft, ctx) {
   let ledgerId = null
   let borrowTxId = null
   try {
-    if (cashSource === 'borrowed_saving' && borrowedAmount > 0) {
-      // Ledger borrow, exactly as saveLedger does: a completed
-      // transaction from the ledger-source fund + a ledger row.
+    if (borrowedAmount > 0) {
+      // Borrow at settle time, for BOTH lenders (2026-12-06): a
+      // completed transaction from the borrowed fund + a ledger row,
+      // exactly as saveLedger does. Before this change only
+      // borrowed_saving did this; borrowed_fund created no transaction,
+      // so the overspend (e.g. Rp 28,000 from Pocket Funds) was
+      // invisible in fund_balance / bank_balance until repayment.
+      // cash_income never reaches here: borrowedAmount is 0 for it.
       const borrowDate = date ?? tx.transaction_date
       const bt = await supabase
         .from('transaction')
@@ -710,13 +715,16 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
       ctx,
     )
   } else {
-    // Borrowed from a non-ledger fund (e.g. Pocket Funds): no ledger
-    // row exists, so the repayment is a completed transaction from
-    // the paying fund, same shape as payLedger's payment transaction
-    // minus ledger_id. Limitation: fund_balance.repaid only sums
-    // ledger rows, so the borrowed fund's displayed balance does not
-    // auto-restore here — the settlement's repaid_amount is the
-    // source of truth for this repayment.
+    // Legacy path only: settlements created before 2026-12-06 with
+    // cash_source borrowed_fund have no ledger row (settle did not
+    // create a borrow transaction then), so the repayment is a
+    // completed transaction from the paying fund, same shape as
+    // payLedger's payment transaction minus ledger_id. Limitation:
+    // fund_balance.repaid only sums ledger rows, so the borrowed
+    // fund's displayed balance does not auto-restore here — the
+    // settlement's repaid_amount is the source of truth for this
+    // repayment. New borrowed_fund settlements have a ledger_id and
+    // repay via payLedger above, like borrowed_saving.
     const t = await supabase
       .from('transaction')
       .insert({
