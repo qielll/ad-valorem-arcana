@@ -246,7 +246,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
       <div className="absolute inset-x-0 bottom-0 top-145">
         <div ref={scrollRef} className="no-scrollbar h-full overflow-auto">
         <div style={{ minWidth: `calc(var(--u) * ${cfg.minW ?? 1920})` }}>
-          <div className={`sticky top-0 z-30 grid h-87 items-center bg-navy pl-24 pr-12 ${cfg.cols}`}>
+          <div className={`sticky top-0 z-30 grid h-87 items-center bg-navy pl-24 pr-12 ${cfg.cols} ${cfg.colGap ?? ''}`}>
             {cfg.headers.map(([label, cls], i) => (
               <span key={i} className={`whitespace-nowrap fs-48 font-bold ls-4 text-white ${cls}`}>
                 {label}
@@ -272,7 +272,7 @@ export default function ListScreen({ list, rows, onRows, onSave, options, onList
                     setMenu((m) => (m === i ? null : i))
                   }}
                   onDoubleClick={() => startEdit(i)}
-                  className={`relative z-10 grid scroll-mt-110 cursor-default items-center ${cfg.cols} ${cfg.radius} transition-colors duration-150 ${
+                  className={`relative z-10 grid scroll-mt-110 cursor-default items-center ${cfg.cols} ${cfg.colGap ?? ''} ${cfg.radius} transition-colors duration-150 ${
                     sel === i ? 'text-white' : 'text-deep'
                   }`}
                   style={{ height: `calc(var(--u) * ${cfg.rowH})` }}
