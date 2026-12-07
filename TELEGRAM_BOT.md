@@ -53,11 +53,12 @@ added alongside them):
 
 | Command | What it does |
 |---|---|
-| `/start` | Show the menu (Add Transaction / Allocate Funds / Pay Ledger / View Balances) |
+| `/start` | Show the menu (Add Transaction / Allocate Funds / Pay Ledger / View Balances / Planned Transactions) |
 | `/catat` or `/add` | Start the recording flow |
 | `/alokasi` or `/allocate` | Start the allocation flow |
 | `/pay` or `/bayar` | Start the ledger payment flow |
 | `/saldo` or `/balance` | Bank balances (Spending/Savings) and all fund balances |
+| `/rencana` or `/planned` | View planned vs done transactions for the current period, by fund — pick a fund (or All funds) and see ✅ Done (completed) and 🕓 Not done yet (planned), with totals per group. Read-only; account-sourced rows have no fund, so they are not shown. |
 | `/batal` or `/cancel` | Cancel the flow in progress |
 | `/help` | Help on amount & date formats |
 
