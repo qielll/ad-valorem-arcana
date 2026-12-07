@@ -118,6 +118,7 @@ const menuKeyboard: TgKeyboard = {
     [{ text: "📊 Allocate Funds", callback_data: "menu:alokasi" }],
     [{ text: "💳 Pay Ledger", callback_data: "menu:pay" }],
     [{ text: "💰 View Balances", callback_data: "menu:saldo" }],
+    [{ text: "📋 Planned Transactions", callback_data: "menu:planned" }],
   ],
 };
 
@@ -259,6 +260,83 @@ async function fundBalanceText(fundId: string): Promise<string | null> {
   const balance = fundBalanceOf(rec);
   const free = balance - Number(rec.planned);
   return `${rec.fund_name} balance now: ${formatRupiah(balance)} (free ${formatRupiah(free)})`;
+}
+
+/* ---------------- Planned transactions, by fund ----------------
+   Read-only view: for the current period (today in Asia/Jakarta),
+   list a fund's transactions split into Done (completed) and
+   Not done yet (planned), so the user can see which plans are
+   finished and which are still open. Account-sourced rows have no
+   fund, so they are not shown here; Borrow:/Repay: rows are
+   completed fund transactions, so they appear under Done. */
+
+async function plannedFundKeyboard(): Promise<TgKeyboard> {
+  const { data, error } = await supabase
+    .from("fund")
+    .select("id, fund_name")
+    .order("created_at", { ascending: true });
+  if (error) throw new Error(error.message);
+  const rows: TgButton[][] = (data ?? []).map((f) => [
+    { text: `🗂️ ${f.fund_name as string}`, callback_data: `plfund:${f.id}` },
+  ]);
+  rows.push([{ text: "🗂️ All funds", callback_data: "plfund:all" }]);
+  rows.push([{ text: "❌ Cancel", callback_data: "flow:cancel" }]);
+  return { inline_keyboard: rows };
+}
+
+async function plannedText(fundId: string | null): Promise<string> {
+  const today = todayISOJakarta(0);
+  const { month, year } = periodOfISO(today);
+  const periode = await supabase
+    .from("periode")
+    .select("id")
+    .eq("periode_month", month)
+    .eq("periode_year", year)
+    .maybeSingle();
+  if (periode.error) throw new Error(periode.error.message);
+  if (!periode.data) return `📋 No period ${periodLabel(month, year)} yet — nothing planned.`;
+
+  let fundName = "All funds";
+  if (fundId) {
+    fundName = (await sourceName("fund", fundId)) ?? "Unknown fund";
+  }
+
+  let q = supabase
+    .from("transaction")
+    .select("transaction_name, amount, transaction_date, transaction_status, fund_id")
+    .eq("periode_id", periode.data.id as string)
+    .order("transaction_date", { ascending: true })
+    .order("transaction_name", { ascending: true });
+  if (fundId) q = q.eq("fund_id", fundId);
+  else q = q.not("fund_id", "is", null);
+  const { data, error } = await q;
+  if (error) throw new Error(error.message);
+
+  type Row = { transaction_name: string; amount: number; transaction_date: string; transaction_status: string; fund_id: string };
+  const rows = (data ?? []) as unknown as Row[];
+  const done = rows.filter((r) => r.transaction_status === "completed");
+  const planned = rows.filter((r) => r.transaction_status === "planned");
+  const sum = (rs: Row[]) => rs.reduce((s, r) => s + Number(r.amount), 0);
+  const line = (r: Row) => `• ${fmtDateId(r.transaction_date)} — ${r.transaction_name}: ${formatRupiah(Number(r.amount))}`;
+
+  const lines = [
+    `📋 Planned — ${fundName} (${periodLabel(month, year)})`,
+    "",
+    `✅ Done (${done.length}, ${formatRupiah(sum(done))}):`,
+    ...(done.length ? done.map(line) : ["• — none yet —"]),
+    "",
+    `🕓 Not done yet (${planned.length}, ${formatRupiah(sum(planned))}):`,
+    ...(planned.length ? planned.map(line) : ["• — all done —"]),
+  ];
+  return lines.join("\n");
+}
+
+async function askPlannedFund(chatId: number): Promise<void> {
+  await send(
+    chatId,
+    "📋 Planned transactions — which fund do you want to see?",
+    await plannedFundKeyboard(),
+  );
 }
 
 /* ---------------- Simpan transaksi (port dari saveTransaction di web) ---------------- */
@@ -785,6 +863,10 @@ async function handleMessage(msg: TgMessage): Promise<void> {
     await send(chatId, await balancesText(), menuKeyboard);
     return;
   }
+  if (text === "/rencana" || text === "/planned" || text === "/plan") {
+    await askPlannedFund(chatId);
+    return;
+  }
   if (text === "/batal" || text === "/cancel") {
     await clearSession(chatId);
     await send(chatId, "Flow cancelled.", menuKeyboard);
@@ -793,7 +875,7 @@ async function handleMessage(msg: TgMessage): Promise<void> {
   if (text === "/help") {
     await send(
       chatId,
-      "Commands:\n/catat or /add — record a new transaction\n/alokasi or /allocate — set a fund's allocation for a period\n/pay or /bayar — pay a ledger debt from a fund\n/saldo or /balance — view bank & fund balances\n/batal or /cancel — cancel the flow in progress\n\nFor amounts, formats like 25.000, 25rb, or 1,5jt are accepted. For dates, e.g. 21 Nov 2026, 21/11/2026, 2026-11-21.",
+      "Commands:\n/catat or /add — record a new transaction\n/alokasi or /allocate — set a fund's allocation for a period\n/pay or /bayar — pay a ledger debt from a fund\n/saldo or /balance — view bank & fund balances\n/rencana or /planned — view planned vs done transactions, by fund\n/batal or /cancel — cancel the flow in progress\n\nFor amounts, formats like 25.000, 25rb, or 1,5jt are accepted. For dates, e.g. 21 Nov 2026, 21/11/2026, 2026-11-21.",
       menuKeyboard,
     );
     return;
@@ -929,6 +1011,12 @@ async function handleCallback(cb: TgCallback): Promise<void> {
   if (data === "menu:pay") return startPayFlow(chatId, userId);
   if (data === "menu:saldo") {
     await send(chatId, await balancesText(), menuKeyboard);
+    return;
+  }
+  if (data === "menu:planned") return askPlannedFund(chatId);
+  if (data.startsWith("plfund:")) {
+    const fundId = data.slice("plfund:".length);
+    await send(chatId, await plannedText(fundId === "all" ? null : fundId), menuKeyboard);
     return;
   }
   if (data === "flow:cancel" || data === "cf:cancel") {
