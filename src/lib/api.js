@@ -673,9 +673,97 @@ export async function settleOperational(draft, ctx) {
   }
 }
 
+// Operational repayments are paid in cash, not out of a fund's
+// allocation. The paying source is always the account
+// "Operational Reconcile Cash", automatically — no picker, no manual
+// input. The account must be Outcome, with no bank (cash) and feeding
+// no fund, so the Pay transaction:
+//   - does not count in allocation_usage for any fund (that view only
+//     sums fund_id transactions, so Operational stays at Rp10,000/day),
+//   - does not move bank_balance at repay time (it is not a fund
+//     transaction, not a spending-bank account transaction, and the
+//     ledger guard stays 0: repaid − Pay sum = 0 before and after),
+//   - restores Pocket Funds only via ledger.repaid_amount, which
+//     fund_balance attributes to the Borrow transaction's fund.
+// An income account feeding a fund would do the opposite: it would
+// credit that fund via extra_in on top of the ledger repaid amount.
+const OPERATIONAL_REPAY_ACCOUNT = 'Operational Reconcile Cash'
+
+function resolveOperationalRepayAccount(ctx) {
+  const account = (ctx.accounts ?? []).find((a) => a.name === OPERATIONAL_REPAY_ACCOUNT)
+  need(account, 'Operational Reconcile Cash account not found (add it on the Accounts list).')
+  need(
+    account.type === 'out',
+    'Operational Reconcile Cash must be Outcome, not Income — change it on the Accounts list.',
+  )
+  need(
+    !account.bank,
+    'Operational Reconcile Cash must have no bank (cash) — clear Bank on the Accounts list.',
+  )
+  need(
+    !account.feeds,
+    'Operational Reconcile Cash must not feed a fund — clear Feeds Fund on the Accounts list.',
+  )
+  return account
+}
+
+// Pay one ledger from the Operational cash account. Same shape as
+// payLedger, but account-sourced: the Pay transaction carries
+// account_id (not fund_id), so it never counts as fund spending or
+// allocation usage. Re-reads the ledger so the guard uses fresh
+// numbers, and rolls the Pay transaction back if the ledger update fails.
+async function payLedgerFromAccount(ledgerId, amount, date, account) {
+  const fresh = await supabase
+    .from('ledger')
+    .select('id, repaid_amount, transaction:transaction_id(transaction_name, amount)')
+    .eq('id', ledgerId)
+    .single()
+  check(fresh.error)
+  const total = Number(fresh.data.transaction?.amount ?? 0)
+  const paid = Number(fresh.data.repaid_amount ?? 0)
+  need(total > 0, 'Ledger entry not found.')
+  need(
+    paid + amount <= total,
+    `Payment exceeds the unpaid remainder (${fmtNum(total - paid)} left).`,
+  )
+  const t = await supabase
+    .from('transaction')
+    .insert({
+      transaction_name: `Pay: ${fresh.data.transaction.transaction_name}`,
+      category_id: await ensureCategoryId('Ledger'),
+      amount,
+      transaction_date: date,
+      transaction_status: 'completed',
+      is_planned: false,
+      account_id: account.id,
+      fund_id: null,
+      periode_id: await periodIdFor(date),
+      ledger_id: ledgerId,
+    })
+    .select('id')
+    .single()
+  check(t.error)
+  const newPaid = paid + amount
+  const l = await supabase
+    .from('ledger')
+    .update({
+      repaid_amount: newPaid,
+      repayment_status: newPaid >= total ? 'paid' : 'partial',
+    })
+    .eq('id', ledgerId)
+  if (l.error) {
+    await supabase.from('transaction').delete().eq('id', t.data.id)
+    check(l.error)
+  }
+  return t.data.id
+}
+
 // Repay a settlement's borrow. `draft` is either the PayLedgerForm
 // shape { fund, amount, date } or the generic-editor shape
 // { paid, date } where paid is the new total repaid amount.
+// The paying source is always the Operational Reconcile Cash account
+// (see above) — draft.fund is ignored, so editing Paid on the
+// Operational list no longer needs a paying-fund picker.
 export async function repayOperationalSettlement(settlementRow, draft, ctx) {
   const borrowed = parseNum(settlementRow.borrowed) ?? 0
   need(borrowed > 0, 'This settlement has nothing borrowed to repay.')
@@ -703,28 +791,24 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
     freshPaid + delta <= freshBorrowed,
     `Repayment exceeds the unpaid remainder (${fmtNum(freshBorrowed - freshPaid)} left).`,
   )
-  const payingFundName = text(draft.fund) || 'Operational Funds'
-  const payingFund = (ctx.funds ?? []).find((f) => f.name === payingFundName)
-  need(payingFund, 'Pick the paying fund first.')
+  const payingAccount = resolveOperationalRepayAccount(ctx)
 
   if (fresh.data.ledger_id) {
-    // Borrowed from Saving Funds: delegate to the existing ledger flow.
-    await payLedger(
-      { id: fresh.data.ledger_id, unpaid: fmtNum(freshBorrowed - freshPaid) },
-      { fund: payingFund.name, amount: String(delta), date: draft.date },
-      ctx,
-    )
+    // New settlements have a ledger row: pay it from the Operational
+    // cash account, not from a fund. Pocket Funds is restored via
+    // ledger.repaid_amount, Operational's allocation is untouched.
+    await payLedgerFromAccount(fresh.data.ledger_id, delta, date, payingAccount)
   } else {
     // Legacy path only: settlements created before 2026-12-06 with
     // cash_source borrowed_fund have no ledger row (settle did not
     // create a borrow transaction then), so the repayment is a
-    // completed transaction from the paying fund, same shape as
-    // payLedger's payment transaction minus ledger_id. Limitation:
-    // fund_balance.repaid only sums ledger rows, so the borrowed
-    // fund's displayed balance does not auto-restore here — the
-    // settlement's repaid_amount is the source of truth for this
+    // completed transaction from the cash account, same shape as
+    // payLedgerFromAccount's payment transaction minus ledger_id.
+    // Limitation: fund_balance.repaid only sums ledger rows, so the
+    // borrowed fund's displayed balance does not auto-restore here —
+    // the settlement's repaid_amount is the source of truth for this
     // repayment. New borrowed_fund settlements have a ledger_id and
-    // repay via payLedger above, like borrowed_saving.
+    // repay via payLedgerFromAccount above, like borrowed_saving.
     const t = await supabase
       .from('transaction')
       .insert({
@@ -734,8 +818,8 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
         transaction_date: date,
         transaction_status: 'completed',
         is_planned: false,
-        account_id: null,
-        fund_id: payingFund.id,
+        account_id: payingAccount.id,
+        fund_id: null,
         periode_id: await periodIdFor(date),
         ledger_id: null,
       })
