@@ -22,6 +22,10 @@
 // tanpa pilihan pembayar — pembayarannya selalu dari akun
 // "Operational Reconcile Cash" (Outcome, tanpa bank, tanpa fund),
 // dan selain ledger, settlement-nya juga ikut diperbarui.
+// Kelebihan bayar (di atas sisa utang) dicatat terpisah sebagai
+// transaksi Excess dari akun "Operational Reconcile Excess"
+// (Income, tanpa bank, feeds Pocket Funds) — tanpa ledger_id,
+// jadi tidak dihitung sebagai Pay dan tidak double-count.
 //
 // Keamanan (fungsi ini pada dasarnya memegang akses tulis penuh ke database):
 //   1. verify_jwt harus MATI untuk fungsi ini (Telegram tidak bisa mengirim JWT
@@ -842,6 +846,7 @@ async function doPaySave(chatId: number, userId: number, session: Session): Prom
 /* ---------------- Bayar settlement Operational (port dari repayOperationalSettlement di web, PR #10) ---------------- */
 
 const OPERATIONAL_REPAY_ACCOUNT = "Operational Reconcile Cash";
+const OPERATIONAL_EXCESS_ACCOUNT = "Operational Reconcile Excess";
 
 interface OpenSettlement {
   id: string;
@@ -901,6 +906,42 @@ async function resolveOperationalRepayAccount(): Promise<{ id: string }> {
   }
   if (rec.feeds_fund_id) {
     throw new Error("Operational Reconcile Cash must not feed a fund — clear Feeds Fund on the Accounts list.");
+  }
+  return { id: rec.id as string };
+}
+
+async function resolveOperationalExcessAccount(): Promise<{ id: string }> {
+  const fund = await supabase
+    .from("fund")
+    .select("id")
+    .eq("fund_name", "Pocket Funds")
+    .maybeSingle();
+  if (fund.error) throw new Error(fund.error.message);
+  if (!fund.data) throw new Error("Pocket Funds not found.");
+  const pocketId = fund.data.id as string;
+  const found = await supabase
+    .from("account")
+    .select("id, account_type, bank, feeds_fund_id")
+    .eq("account_name", OPERATIONAL_EXCESS_ACCOUNT)
+    .maybeSingle();
+  if (found.error) throw new Error(found.error.message);
+  if (!found.data) {
+    throw new Error("Operational Reconcile Excess account not found (add it on the Accounts list: Income, no bank, feeds Pocket Funds).");
+  }
+  const rec = found.data as unknown as {
+    id: string;
+    account_type: string;
+    bank: string | null;
+    feeds_fund_id: string | null;
+  };
+  if (rec.account_type !== "income") {
+    throw new Error("Operational Reconcile Excess must be Income, not Outcome — change it on the Accounts list.");
+  }
+  if (rec.bank) {
+    throw new Error("Operational Reconcile Excess must have no bank (cash) — clear Bank on the Accounts list.");
+  }
+  if (rec.feeds_fund_id !== pocketId) {
+    throw new Error("Operational Reconcile Excess must feed Pocket Funds — set Feeds Fund to Pocket Funds on the Accounts list.");
   }
   return { id: rec.id as string };
 }
@@ -965,9 +1006,13 @@ async function doOpsSave(chatId: number, userId: number, session: Session): Prom
     const borrowed = Number(frec.borrowed_amount);
     const paid = Number(frec.repaid_amount);
     if (!(ops.amount > 0)) throw new Error("The payment amount must be greater than 0.");
-    if (paid + ops.amount > borrowed) {
-      throw new Error(`Payment exceeds the unpaid remainder (${formatRupiah(borrowed - paid)} left).`);
-    }
+    // Overpayment is allowed: only the unpaid part repays the borrow;
+    // the rest is excess cash to Pocket Funds (see below).
+    const unpaid = borrowed - paid;
+    if (unpaid <= 0) throw new Error("This settlement is already fully repaid.");
+    const payAmount = Math.min(ops.amount, unpaid);
+    const excess = ops.amount - payAmount;
+    const excessAccount = excess > 0 ? await resolveOperationalExcessAccount() : null;
     const led = await supabase
       .from("ledger")
       .select("id, repaid_amount, transaction:transaction_id(amount)")
@@ -981,18 +1026,42 @@ async function doOpsSave(chatId: number, userId: number, session: Session): Prom
     if (!lrec?.transaction) throw new Error("Ledger entry not found.");
     const total = Number(lrec.transaction.amount);
     const ledgerPaid = Number(lrec.repaid_amount);
-    if (ledgerPaid + ops.amount > total) {
+    if (ledgerPaid + payAmount > total) {
       throw new Error(`Payment exceeds the ledger remainder (${formatRupiah(total - ledgerPaid)} left).`);
     }
     const date = ops.date ?? todayISOJakarta();
 
-    // Tulis 1 dari 3: transaksi pembayaran (account cash, completed, ber-ledger_id).
+    // Tulis 0 dari 4 (bila ada kelebihan): transaksi excess ke Pocket
+    // Funds — tanpa ledger_id, supaya tidak dihitung sebagai Pay.
+    let excessTxId: string | null = null;
+    if (excessAccount) {
+      const ex = await supabase
+        .from("transaction")
+        .insert({
+          transaction_name: `Excess: Borrow: ${frec.transaction.transaction_name}`,
+          category_id: await ledgerCategoryId(),
+          amount: excess,
+          transaction_date: date,
+          transaction_status: "completed",
+          is_planned: false,
+          account_id: excessAccount.id,
+          fund_id: null,
+          periode_id: await ensurePeriodId(date),
+          ledger_id: null,
+        })
+        .select("id")
+        .single();
+      if (ex.error) throw new Error(ex.error.message);
+      excessTxId = ex.data.id as string;
+    }
+
+    // Tulis 1 dari 4: transaksi pembayaran (account cash, completed, ber-ledger_id).
     const t = await supabase
       .from("transaction")
       .insert({
         transaction_name: `Pay: Borrow: ${frec.transaction.transaction_name}`,
         category_id: await ledgerCategoryId(),
-        amount: ops.amount,
+        amount: payAmount,
         transaction_date: date,
         transaction_status: "completed",
         is_planned: false,
@@ -1003,11 +1072,14 @@ async function doOpsSave(chatId: number, userId: number, session: Session): Prom
       })
       .select("id")
       .single();
-    if (t.error) throw new Error(t.error.message);
+    if (t.error) {
+      if (excessTxId) await supabase.from("transaction").delete().eq("id", excessTxId);
+      throw new Error(t.error.message);
+    }
     const txId = t.data.id as string;
 
-    // Tulis 2 dari 3: naikkan Paid di ledger; gagal -> hapus lagi transaksi di atas.
-    const newLedgerPaid = ledgerPaid + ops.amount;
+    // Tulis 2 dari 4: naikkan Paid di ledger; gagal -> hapus lagi transaksi di atas.
+    const newLedgerPaid = ledgerPaid + payAmount;
     const updLedger = await supabase
       .from("ledger")
       .update({
@@ -1017,11 +1089,12 @@ async function doOpsSave(chatId: number, userId: number, session: Session): Prom
       .eq("id", frec.ledger_id);
     if (updLedger.error) {
       await supabase.from("transaction").delete().eq("id", txId);
+      if (excessTxId) await supabase.from("transaction").delete().eq("id", excessTxId);
       throw new Error(updLedger.error.message);
     }
 
-    // Tulis 3 dari 3: naikkan Paid di settlement; gagal -> kembalikan ledger & hapus transaksi.
-    const newPaid = paid + ops.amount;
+    // Tulis 3 dari 4: naikkan Paid di settlement; gagal -> kembalikan ledger & hapus transaksi.
+    const newPaid = paid + payAmount;
     const updSet = await supabase
       .from("operational_settlement")
       .update({
@@ -1036,18 +1109,19 @@ async function doOpsSave(chatId: number, userId: number, session: Session): Prom
         repayment_status: ledgerPaid >= total ? "paid" : ledgerPaid > 0 ? "partial" : "pending",
       }).eq("id", frec.ledger_id);
       await supabase.from("transaction").delete().eq("id", txId);
+      if (excessTxId) await supabase.from("transaction").delete().eq("id", excessTxId);
       throw new Error(updSet.error.message);
     }
 
     await clearSession(chatId);
     const remaining = borrowed - newPaid;
-    let text = `✅ Payment saved!\n\n${opsSummaryLines({ ...ops, paid }).join("\n")}`;
+    let text = `✅ Payment saved!\n\n${opsSummaryLines({ ...ops, paid, excess }).join("\n")}`;
     text += remaining > 0
       ? `\n\n${ops.settlementName} still has ${formatRupiah(remaining)} unpaid.`
       : `\n\n🎉 ${ops.settlementName} is fully reconciled!`;
     await send(chatId, text, {
       inline_keyboard: [
-        [{ text: "↩️ Undo (reverse this payment)", callback_data: `opundo:${txId}:${frec.ledger_id}:${ops.settlementId}:${ops.amount}` }],
+        [{ text: "↩️ Undo (reverse this payment)", callback_data: `opundo:${txId}:${frec.ledger_id}:${ops.settlementId}:${payAmount}:${excessTxId ?? "0"}:${excess}` }],
         [{ text: "💵 Pay another Operational day", callback_data: "menu:ops" }],
         [{ text: "💰 View Balances", callback_data: "menu:saldo" }],
       ],
@@ -1240,11 +1314,10 @@ async function handleMessage(msg: TgMessage): Promise<void> {
         await send(chatId, "That amount isn't valid — it must be a number greater than 0. Examples: 18500, 18.500, 18,5rb.", cancelButton);
         return;
       }
-      if (amount > unpaid) {
-        await send(chatId, `That exceeds the unpaid remainder of ${formatRupiah(unpaid)}. Enter a smaller amount.`, cancelButton);
-        return;
-      }
-      session.ops = { ...(session.ops ?? {}), amount, date: todayISOJakarta() };
+      // Overpayment is allowed: the part above the unpaid remainder
+      // goes to Pocket Funds as excess (shown on the confirm screen).
+      const excess = Math.max(0, amount - unpaid);
+      session.ops = { ...(session.ops ?? {}), amount, excess, date: todayISOJakarta() };
       await askOpsConfirm(chatId, userId, session.ops);
       return;
     }
@@ -1321,8 +1394,10 @@ async function handleCallback(cb: TgCallback): Promise<void> {
 
   if (data.startsWith("opundo:")) {
     // Balikkan pembayaran Operational: turunkan Paid di ledger DAN di
-    // settlement (keduanya adalah sumber kebenaran sisa utang), lalu hapus transaksinya.
-    const [, txId, ledgerId, settlementId, amountStr] = data.split(":");
+    // settlement (keduanya adalah sumber kebenaran sisa utang), lalu hapus
+    // transaksinya — plus transaksi excess bila ada (bentuk lama tanpa
+    // excess tetap bisa di-undo: field excess kosong).
+    const [, txId, ledgerId, settlementId, amountStr, excessTxId, excessStr] = data.split(":");
     const amount = Number(amountStr);
     const fresh = await supabase
       .from("ledger")
@@ -1371,11 +1446,18 @@ async function handleCallback(cb: TgCallback): Promise<void> {
       return;
     }
     const del = await supabase.from("transaction").delete().eq("id", txId);
+    let delExcessError: string | null = null;
+    if (excessTxId && excessTxId !== "0") {
+      const delEx = await supabase.from("transaction").delete().eq("id", excessTxId);
+      if (delEx.error) delExcessError = delEx.error.message;
+    }
     await send(
       chatId,
       del.error
         ? `⚠️ The ledger and settlement were restored, but deleting the payment transaction failed: ${del.error.message}`
-        : "↩️ Operational payment reversed (ledger and settlement restored, transaction deleted).",
+        : delExcessError
+          ? `⚠️ The ledger and settlement were restored, but deleting the excess transaction failed: ${delExcessError}`
+          : "↩️ Operational payment reversed (ledger and settlement restored, transaction deleted).",
       menuKeyboard,
     );
     return;
