@@ -251,6 +251,34 @@ export function paySummaryLines(p: PayDraft): string[] {
   return lines;
 }
 
+/** Draf pembayaran settlement Operational yang dikumpulkan selama alur /operasional.
+    Sama seperti PayDraft, tapi tanpa fund pembayar: pembayarannya selalu
+    dari akun "Operational Reconcile Cash" (otomatis, seperti web PR #10). */
+export interface OpsDraft {
+  settlementId?: string;
+  ledgerId?: string;
+  settlementName?: string;
+  borrowed?: number;
+  paid?: number; // repaid_amount settlement sejauh ini
+  amount?: number; // nominal pembayaran ini
+  date?: string; // ISO; pembayaran selalu bertanggal hari ini di bot
+}
+
+/** Baris-baris ringkasan draf pembayaran Operational untuk konfirmasi & pesan sukses. */
+export function opsSummaryLines(o: OpsDraft): string[] {
+  const unpaid = (o.borrowed ?? 0) - (o.paid ?? 0);
+  const lines = [
+    `Settlement: ${o.settlementName ?? "-"}`,
+    `Paying from: Operational Reconcile Cash`,
+    `Amount: ${o.amount !== undefined ? formatRupiah(o.amount) : "-"}`,
+    `Date: ${o.date ? fmtDateId(o.date) : "-"}`,
+  ];
+  if (o.amount !== undefined) {
+    lines.push(`Unpaid after payment: ${formatRupiah(Math.max(0, unpaid - o.amount))}`);
+  }
+  return lines;
+}
+
 /** Baris-baris ringkasan draf, dipakai di layar konfirmasi dan pesan sukses. */
 export function summaryLines(d: TxDraft): string[] {
   const lines = [
