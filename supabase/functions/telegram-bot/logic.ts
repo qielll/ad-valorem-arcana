@@ -260,21 +260,28 @@ export interface OpsDraft {
   settlementName?: string;
   borrowed?: number;
   paid?: number; // repaid_amount settlement sejauh ini
-  amount?: number; // nominal pembayaran ini
+  amount?: number; // nominal total yang dibayar (pay + excess)
+  excess?: number; // bagian di atas sisa utang, ke Pocket Funds via Operational Reconcile Excess
   date?: string; // ISO; pembayaran selalu bertanggal hari ini di bot
 }
 
 /** Baris-baris ringkasan draf pembayaran Operational untuk konfirmasi & pesan sukses. */
 export function opsSummaryLines(o: OpsDraft): string[] {
   const unpaid = (o.borrowed ?? 0) - (o.paid ?? 0);
+  const excess = o.excess ?? 0;
+  const payAmount = (o.amount ?? 0) - excess;
   const lines = [
     `Settlement: ${o.settlementName ?? "-"}`,
     `Paying from: Operational Reconcile Cash`,
     `Amount: ${o.amount !== undefined ? formatRupiah(o.amount) : "-"}`,
     `Date: ${o.date ? fmtDateId(o.date) : "-"}`,
   ];
+  if (excess > 0) {
+    lines.push(`  of which repays the borrow: ${formatRupiah(payAmount)}`);
+    lines.push(`  of which excess to Pocket Funds: ${formatRupiah(excess)}`);
+  }
   if (o.amount !== undefined) {
-    lines.push(`Unpaid after payment: ${formatRupiah(Math.max(0, unpaid - o.amount))}`);
+    lines.push(`Unpaid after payment: ${formatRupiah(Math.max(0, unpaid - payAmount))}`);
   }
   return lines;
 }
