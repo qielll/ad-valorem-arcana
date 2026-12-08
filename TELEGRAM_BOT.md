@@ -63,9 +63,16 @@ Saving records a payment transaction from that account (dated today, category
 settlement's Paid amount / status (Partial → Reconciled) in the same step.
 The confirmation screen shows the unpaid remainder after the payment, and the
 Undo button reverses all three (ledger, settlement, transaction deleted).
-Amounts above the unpaid remainder are rejected. If the account is missing or
-not set up as Outcome / no bank / no fund, saving fails with a message telling
-you to fix it on the Accounts list.
+If you pay MORE than the unpaid remainder, the overpayment is allowed and
+split: only the unpaid part repays the borrow, and the excess is recorded as
+a separate `Excess: Borrow: …` transaction from the account
+"Operational Reconcile Excess" (Income, no bank, feeds Pocket Funds) — with
+no `ledger_id`, so it never counts as a ledger Pay and never double-counts.
+The settlement's Paid is capped at the borrowed amount. The confirmation
+screen shows the split before saving. If that account is missing or not set
+up as Income / no bank / feeds Pocket Funds, an overpayment fails with a
+message telling you to fix it on the Accounts list (an exact payment still
+works without it). Undo also deletes the excess transaction when there is one.
 
 Available commands (Indonesian commands keep working; English aliases were
 added alongside them):
