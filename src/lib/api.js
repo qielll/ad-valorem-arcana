@@ -707,6 +707,63 @@ function resolveOperationalRepayAccount(ctx) {
   return account
 }
 
+// Excess account for overpayments: when the user pays back MORE than the
+// borrowed amount, only the part above the borrow goes here — as a
+// separate income transaction to Pocket Funds, with ledger_id null so it
+// never counts as a ledger Pay (the guard only sums transactions with a
+// ledger_id). This is the one place an income account feeding a fund is
+// correct: the excess is NEW cash the user is adding to Pocket, not the
+// repayment itself. Crediting the whole Pay amount this way would
+// double-count (repaid + extra_in for the same money); crediting only
+// the excess does not. Bank is empty (cash, like the repay account): the
+// excess is physical cash, not a bank deposit, so bank_balance does not
+// move — only Pocket's fund_balance gains the excess via extra_in.
+const OPERATIONAL_EXCESS_ACCOUNT = 'Operational Reconcile Excess'
+
+function resolveOperationalExcessAccount(ctx) {
+  const account = (ctx.accounts ?? []).find((a) => a.name === OPERATIONAL_EXCESS_ACCOUNT)
+  need(account, 'Operational Reconcile Excess account not found (add it on the Accounts list: Income, no bank, feeds Pocket Funds).')
+  need(
+    account.type === 'in',
+    'Operational Reconcile Excess must be Income, not Outcome — change it on the Accounts list.',
+  )
+  need(
+    !account.bank,
+    'Operational Reconcile Excess must have no bank (cash) — clear Bank on the Accounts list.',
+  )
+  need(
+    account.feeds === 'Pocket Funds',
+    'Operational Reconcile Excess must feed Pocket Funds — set Feeds Fund to Pocket Funds on the Accounts list.',
+  )
+  return account
+}
+
+// Record the part of a repayment above the unpaid borrow as excess cash
+// to Pocket Funds. Returns the new transaction id, or null when there is
+// no excess. The transaction has no ledger_id, so it never affects the
+// ledger guard or the settlement's repaid amount.
+async function recordOperationalExcess(settlementName, excess, date, account) {
+  if (!(excess > 0)) return null
+  const t = await supabase
+    .from('transaction')
+    .insert({
+      transaction_name: `Excess: Borrow: ${settlementName}`,
+      category_id: await ensureCategoryId('Ledger'),
+      amount: excess,
+      transaction_date: date,
+      transaction_status: 'completed',
+      is_planned: false,
+      account_id: account.id,
+      fund_id: null,
+      periode_id: await periodIdFor(date),
+      ledger_id: null,
+    })
+    .select('id')
+    .single()
+  check(t.error)
+  return t.data.id
+}
+
 // Pay one ledger from the Operational cash account. Same shape as
 // payLedger, but account-sourced: the Pay transaction carries
 // account_id (not fund_id), so it never counts as fund spending or
@@ -764,6 +821,10 @@ async function payLedgerFromAccount(ledgerId, amount, date, account) {
 // The paying source is always the Operational Reconcile Cash account
 // (see above) — draft.fund is ignored, so editing Paid on the
 // Operational list no longer needs a paying-fund picker.
+// Overpayment is allowed: only the unpaid part repays the borrow, and
+// the rest is recorded as excess cash to Pocket Funds via the
+// Operational Reconcile Excess account (see recordOperationalExcess).
+// The settlement's repaid amount is capped at the borrowed amount.
 export async function repayOperationalSettlement(settlementRow, draft, ctx) {
   const borrowed = parseNum(settlementRow.borrowed) ?? 0
   need(borrowed > 0, 'This settlement has nothing borrowed to repay.')
@@ -787,17 +848,35 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
   const freshBorrowed = Number(fresh.data.borrowed_amount)
   const freshPaid = Number(fresh.data.repaid_amount)
   need(freshBorrowed > 0, 'This settlement has nothing borrowed to repay.')
-  need(
-    freshPaid + delta <= freshBorrowed,
-    `Repayment exceeds the unpaid remainder (${fmtNum(freshBorrowed - freshPaid)} left).`,
-  )
+  const unpaid = freshBorrowed - freshPaid
+  need(unpaid > 0, 'This settlement is already fully repaid.')
+  const payAmount = Math.min(delta, unpaid)
+  const excess = delta - payAmount
   const payingAccount = resolveOperationalRepayAccount(ctx)
+  // Resolve the excess account up front so a missing/misconfigured
+  // account fails before any payment is written.
+  const excessAccount = excess > 0 ? resolveOperationalExcessAccount(ctx) : null
+  // Record the excess first so a later failure can roll it back.
+  let excessTxId = null
+  if (excessAccount) {
+    excessTxId = await recordOperationalExcess(
+      fresh.data.transaction?.transaction_name ?? settlementRow.name ?? 'Operational',
+      excess,
+      date,
+      excessAccount,
+    )
+  }
 
   if (fresh.data.ledger_id) {
     // New settlements have a ledger row: pay it from the Operational
     // cash account, not from a fund. Pocket Funds is restored via
     // ledger.repaid_amount, Operational's allocation is untouched.
-    await payLedgerFromAccount(fresh.data.ledger_id, delta, date, payingAccount)
+    try {
+      await payLedgerFromAccount(fresh.data.ledger_id, payAmount, date, payingAccount)
+    } catch (e) {
+      if (excessTxId) await supabase.from('transaction').delete().eq('id', excessTxId)
+      throw e
+    }
   } else {
     // Legacy path only: settlements created before 2026-12-06 with
     // cash_source borrowed_fund have no ledger row (settle did not
@@ -814,7 +893,7 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
       .insert({
         transaction_name: `Repay: ${fresh.data.transaction?.transaction_name ?? settlementRow.name ?? 'Operational'}`,
         category_id: await ensureCategoryId('Ledger'),
-        amount: delta,
+        amount: payAmount,
         transaction_date: date,
         transaction_status: 'completed',
         is_planned: false,
@@ -829,19 +908,20 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
     const upd = await supabase
       .from('operational_settlement')
       .update({
-        repaid_amount: freshPaid + delta,
-        repayment_status: freshPaid + delta >= freshBorrowed ? 'paid' : 'partial',
-        status: freshPaid + delta >= freshBorrowed ? 'reconciled' : 'partial',
+        repaid_amount: freshPaid + payAmount,
+        repayment_status: freshPaid + payAmount >= freshBorrowed ? 'paid' : 'partial',
+        status: freshPaid + payAmount >= freshBorrowed ? 'reconciled' : 'partial',
       })
       .eq('id', settlementRow.id)
     if (upd.error) {
       await supabase.from('transaction').delete().eq('id', t.data.id)
+      if (excessTxId) await supabase.from('transaction').delete().eq('id', excessTxId)
       check(upd.error)
     }
     return t.data.id
   }
 
-  const newPaid = freshPaid + delta
+  const newPaid = freshPaid + payAmount
   const upd = await supabase
     .from('operational_settlement')
     .update({
@@ -850,6 +930,9 @@ export async function repayOperationalSettlement(settlementRow, draft, ctx) {
       status: newPaid >= freshBorrowed ? 'reconciled' : 'partial',
     })
     .eq('id', settlementRow.id)
+  if (upd.error) {
+    if (excessTxId) await supabase.from('transaction').delete().eq('id', excessTxId)
+  }
   check(upd.error)
   return settlementRow.id
 }
