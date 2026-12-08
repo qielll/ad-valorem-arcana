@@ -16,6 +16,12 @@
 //   Ledger -> Nominal -> Fund pembayar -> Konfirmasi -> Simpan,
 // dengan dua tulis berurutan (insert transaksi pembayaran ber-ledger_id,
 // lalu naikkan repaid_amount) dan rollback bila tulis kedua gagal.
+// Alur bayar Operational (/operasional, alias /ops) meniru
+// repayOperationalSettlement di web (PR #10):
+//   Settlement -> Nominal -> Konfirmasi -> Simpan,
+// tanpa pilihan pembayar — pembayarannya selalu dari akun
+// "Operational Reconcile Cash" (Outcome, tanpa bank, tanpa fund),
+// dan selain ledger, settlement-nya juga ikut diperbarui.
 //
 // Keamanan (fungsi ini pada dasarnya memegang akses tulis penuh ke database):
 //   1. verify_jwt harus MATI untuk fungsi ini (Telegram tidak bisa mengirim JWT
@@ -37,6 +43,7 @@ import {
   parseAmountId,
   parseDateId,
   parsePeriodId,
+  opsSummaryLines,
   paySummaryLines,
   periodLabel,
   periodMonthName,
@@ -46,6 +53,7 @@ import {
   summaryLines,
   todayISOJakarta,
   type AllocDraft,
+  type OpsDraft,
   type PayDraft,
   type TxDraft,
 } from "./logic.ts";
@@ -66,15 +74,17 @@ const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 type Step =
   | "name" | "category" | "source" | "status" | "date" | "amount" | "confirm" | "saving"
   | "alloc_period" | "alloc_fund" | "alloc_amount" | "alloc_confirm" | "alloc_saving"
-  | "pay_ledger" | "pay_amount" | "pay_fund" | "pay_confirm" | "pay_saving";
+  | "pay_ledger" | "pay_amount" | "pay_fund" | "pay_confirm" | "pay_saving"
+  | "ops_settlement" | "ops_amount" | "ops_confirm" | "ops_saving";
 
 interface Session {
   step: Step;
   draft: TxDraft;
   // Draf alokasi/pembayaran hanya ada selama alurnya masing-masing; disimpan
-  // bersarang di kolom `draft` (jsonb) telegram_session: "__alloc" / "__pay".
+  // bersarang di kolom `draft` (jsonb) telegram_session: "__alloc" / "__pay" / "__ops".
   alloc?: AllocDraft;
   pay?: PayDraft;
+  ops?: OpsDraft;
 }
 
 /* ---------------- Telegram API ---------------- */
@@ -117,6 +127,7 @@ const menuKeyboard: TgKeyboard = {
     [{ text: "➕ Add Transaction", callback_data: "menu:catat" }],
     [{ text: "📊 Allocate Funds", callback_data: "menu:alokasi" }],
     [{ text: "💳 Pay Ledger", callback_data: "menu:pay" }],
+    [{ text: "💵 Pay Operational", callback_data: "menu:ops" }],
     [{ text: "💰 View Balances", callback_data: "menu:saldo" }],
     [{ text: "📋 Planned Transactions", callback_data: "menu:planned" }],
   ],
@@ -140,12 +151,13 @@ async function getSession(chatId: number): Promise<Session | null> {
     return null;
   }
   const raw = (data.draft ?? {}) as Record<string, unknown>;
-  const { __alloc, __pay, ...txDraft } = raw;
+  const { __alloc, __pay, __ops, ...txDraft } = raw;
   return {
     step: data.step as Step,
     draft: txDraft as TxDraft,
     alloc: (__alloc as AllocDraft) ?? undefined,
     pay: (__pay as PayDraft) ?? undefined,
+    ops: (__ops as OpsDraft) ?? undefined,
   };
 }
 
@@ -158,6 +170,7 @@ async function setSession(chatId: number, userId: number, session: Session): Pro
       ...session.draft,
       ...(session.alloc ? { __alloc: session.alloc } : {}),
       ...(session.pay ? { __pay: session.pay } : {}),
+      ...(session.ops ? { __ops: session.ops } : {}),
     },
     updated_at: new Date().toISOString(),
   });
@@ -826,6 +839,234 @@ async function doPaySave(chatId: number, userId: number, session: Session): Prom
   }
 }
 
+/* ---------------- Bayar settlement Operational (port dari repayOperationalSettlement di web, PR #10) ---------------- */
+
+const OPERATIONAL_REPAY_ACCOUNT = "Operational Reconcile Cash";
+
+interface OpenSettlement {
+  id: string;
+  ledgerId: string | null;
+  name: string;
+  borrowed: number;
+  paid: number;
+}
+
+async function openOperationalSettlements(): Promise<OpenSettlement[]> {
+  const { data, error } = await supabase
+    .from("operational_settlement")
+    .select("id, borrowed_amount, repaid_amount, ledger_id, transaction:transaction_id(transaction_name)")
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  const out: OpenSettlement[] = [];
+  for (const s of data ?? []) {
+    const rec = s as unknown as {
+      id: string;
+      borrowed_amount: number;
+      repaid_amount: number;
+      ledger_id: string | null;
+      transaction: { transaction_name: string } | null;
+    };
+    if (!rec.transaction) continue;
+    // Hanya settlement dengan ledger (dibuat setelah PR #6); settlement
+    // lama tanpa ledger dibayar lewat web, seperti di sana.
+    if (!rec.ledger_id) continue;
+    const borrowed = Number(rec.borrowed_amount);
+    const paid = Number(rec.repaid_amount);
+    if (borrowed - paid > 0) {
+      out.push({ id: rec.id, ledgerId: rec.ledger_id, name: rec.transaction.transaction_name, borrowed, paid });
+    }
+  }
+  return out;
+}
+
+async function resolveOperationalRepayAccount(): Promise<{ id: string }> {
+  const found = await supabase
+    .from("account")
+    .select("id, account_type, bank, feeds_fund_id")
+    .eq("account_name", OPERATIONAL_REPAY_ACCOUNT)
+    .maybeSingle();
+  if (found.error) throw new Error(found.error.message);
+  if (!found.data) throw new Error("Operational Reconcile Cash account not found (add it on the Accounts list).");
+  const rec = found.data as unknown as {
+    id: string;
+    account_type: string;
+    bank: string | null;
+    feeds_fund_id: string | null;
+  };
+  if (rec.account_type !== "outcome") {
+    throw new Error("Operational Reconcile Cash must be Outcome, not Income — change it on the Accounts list.");
+  }
+  if (rec.bank) {
+    throw new Error("Operational Reconcile Cash must have no bank (cash) — clear Bank on the Accounts list.");
+  }
+  if (rec.feeds_fund_id) {
+    throw new Error("Operational Reconcile Cash must not feed a fund — clear Feeds Fund on the Accounts list.");
+  }
+  return { id: rec.id as string };
+}
+
+async function startOpsFlow(chatId: number, userId: number): Promise<void> {
+  const open = await openOperationalSettlements();
+  if (!open.length) {
+    await send(chatId, "🎉 No unpaid Operational settlements — everything is reconciled.", menuKeyboard);
+    return;
+  }
+  await setSession(chatId, userId, { step: "ops_settlement", draft: {}, ops: {} });
+  const rows: TgButton[][] = open.map((s) => [{
+    text: `${s.name} — unpaid ${formatRupiah(s.borrowed - s.paid)}`,
+    callback_data: `ops:${s.id}`,
+  }]);
+  rows.push([{ text: "❌ Cancel", callback_data: "flow:cancel" }]);
+  await send(chatId, "💵 Pay an Operational settlement.\n\nWhich day do you want to pay?", { inline_keyboard: rows });
+}
+
+async function askOpsAmount(chatId: number, userId: number, ops: OpsDraft): Promise<void> {
+  await setSession(chatId, userId, { step: "ops_amount", draft: {}, ops });
+  const unpaid = (ops.borrowed ?? 0) - (ops.paid ?? 0);
+  await send(
+    chatId,
+    `Paying: ${ops.settlementName}\nUnpaid: ${formatRupiah(unpaid)}\nPaid from: Operational Reconcile Cash (automatic)\n\nHow much do you want to pay?\n(e.g. 18500, 18.500, 18,5rb)`,
+    cancelButton,
+  );
+}
+
+async function askOpsConfirm(chatId: number, userId: number, ops: OpsDraft): Promise<void> {
+  await setSession(chatId, userId, { step: "ops_confirm", draft: {}, ops });
+  await send(chatId, `Please check before saving:\n\n${opsSummaryLines(ops).join("\n")}`, {
+    inline_keyboard: [
+      [{ text: "✅ Save", callback_data: "ocf:save" }],
+      [{ text: "❌ Cancel", callback_data: "flow:cancel" }],
+    ],
+  });
+}
+
+async function doOpsSave(chatId: number, userId: number, session: Session): Promise<void> {
+  await setSession(chatId, userId, { step: "ops_saving", draft: {}, ops: session.ops });
+  const ops = session.ops ?? {};
+  try {
+    if (!ops.settlementId || !ops.ledgerId || !ops.amount) {
+      throw new Error("The payment draft is incomplete.");
+    }
+    const account = await resolveOperationalRepayAccount();
+    // Baca ulang settlement & ledger supaya guard-nya akurat.
+    const fresh = await supabase
+      .from("operational_settlement")
+      .select("id, borrowed_amount, repaid_amount, ledger_id, transaction:transaction_id(transaction_name)")
+      .eq("id", ops.settlementId)
+      .maybeSingle();
+    if (fresh.error) throw new Error(fresh.error.message);
+    const frec = fresh.data as unknown as {
+      borrowed_amount: number;
+      repaid_amount: number;
+      ledger_id: string | null;
+      transaction: { transaction_name: string } | null;
+    } | null;
+    if (!frec?.transaction || !frec.ledger_id) throw new Error("Operational settlement not found.");
+    const borrowed = Number(frec.borrowed_amount);
+    const paid = Number(frec.repaid_amount);
+    if (!(ops.amount > 0)) throw new Error("The payment amount must be greater than 0.");
+    if (paid + ops.amount > borrowed) {
+      throw new Error(`Payment exceeds the unpaid remainder (${formatRupiah(borrowed - paid)} left).`);
+    }
+    const led = await supabase
+      .from("ledger")
+      .select("id, repaid_amount, transaction:transaction_id(amount)")
+      .eq("id", frec.ledger_id)
+      .maybeSingle();
+    if (led.error) throw new Error(led.error.message);
+    const lrec = led.data as unknown as {
+      repaid_amount: number;
+      transaction: { amount: number } | null;
+    } | null;
+    if (!lrec?.transaction) throw new Error("Ledger entry not found.");
+    const total = Number(lrec.transaction.amount);
+    const ledgerPaid = Number(lrec.repaid_amount);
+    if (ledgerPaid + ops.amount > total) {
+      throw new Error(`Payment exceeds the ledger remainder (${formatRupiah(total - ledgerPaid)} left).`);
+    }
+    const date = ops.date ?? todayISOJakarta();
+
+    // Tulis 1 dari 3: transaksi pembayaran (account cash, completed, ber-ledger_id).
+    const t = await supabase
+      .from("transaction")
+      .insert({
+        transaction_name: `Pay: Borrow: ${frec.transaction.transaction_name}`,
+        category_id: await ledgerCategoryId(),
+        amount: ops.amount,
+        transaction_date: date,
+        transaction_status: "completed",
+        is_planned: false,
+        account_id: account.id,
+        fund_id: null,
+        periode_id: await ensurePeriodId(date),
+        ledger_id: frec.ledger_id,
+      })
+      .select("id")
+      .single();
+    if (t.error) throw new Error(t.error.message);
+    const txId = t.data.id as string;
+
+    // Tulis 2 dari 3: naikkan Paid di ledger; gagal -> hapus lagi transaksi di atas.
+    const newLedgerPaid = ledgerPaid + ops.amount;
+    const updLedger = await supabase
+      .from("ledger")
+      .update({
+        repaid_amount: newLedgerPaid,
+        repayment_status: newLedgerPaid >= total ? "paid" : "partial",
+      })
+      .eq("id", frec.ledger_id);
+    if (updLedger.error) {
+      await supabase.from("transaction").delete().eq("id", txId);
+      throw new Error(updLedger.error.message);
+    }
+
+    // Tulis 3 dari 3: naikkan Paid di settlement; gagal -> kembalikan ledger & hapus transaksi.
+    const newPaid = paid + ops.amount;
+    const updSet = await supabase
+      .from("operational_settlement")
+      .update({
+        repaid_amount: newPaid,
+        repayment_status: newPaid >= borrowed ? "paid" : "partial",
+        status: newPaid >= borrowed ? "reconciled" : "partial",
+      })
+      .eq("id", ops.settlementId);
+    if (updSet.error) {
+      await supabase.from("ledger").update({
+        repaid_amount: ledgerPaid,
+        repayment_status: ledgerPaid >= total ? "paid" : ledgerPaid > 0 ? "partial" : "pending",
+      }).eq("id", frec.ledger_id);
+      await supabase.from("transaction").delete().eq("id", txId);
+      throw new Error(updSet.error.message);
+    }
+
+    await clearSession(chatId);
+    const remaining = borrowed - newPaid;
+    let text = `✅ Payment saved!\n\n${opsSummaryLines({ ...ops, paid }).join("\n")}`;
+    text += remaining > 0
+      ? `\n\n${ops.settlementName} still has ${formatRupiah(remaining)} unpaid.`
+      : `\n\n🎉 ${ops.settlementName} is fully reconciled!`;
+    await send(chatId, text, {
+      inline_keyboard: [
+        [{ text: "↩️ Undo (reverse this payment)", callback_data: `opundo:${txId}:${frec.ledger_id}:${ops.settlementId}:${ops.amount}` }],
+        [{ text: "💵 Pay another Operational day", callback_data: "menu:ops" }],
+        [{ text: "💰 View Balances", callback_data: "menu:saldo" }],
+      ],
+    });
+  } catch (e) {
+    await setSession(chatId, userId, { step: "ops_confirm", draft: {}, ops });
+    await send(
+      chatId,
+      `⚠️ Failed to save: ${e instanceof Error ? e.message : String(e)}\nYour draft is safe — tap Save to try again, or Cancel.`,
+      {
+        inline_keyboard: [
+          [{ text: "✅ Save", callback_data: "ocf:save" }],
+          [{ text: "❌ Cancel", callback_data: "flow:cancel" }],
+        ],
+      },
+    );
+  }
+}
+
 /* ---------------- Penanganan update Telegram ---------------- */
 
 interface TgUser { id: number }
@@ -859,6 +1100,7 @@ async function handleMessage(msg: TgMessage): Promise<void> {
   if (text === "/catat" || text === "/add") return startFlow(chatId, userId);
   if (text === "/alokasi" || text === "/allocate") return startAllocFlow(chatId, userId);
   if (text === "/pay" || text === "/bayar") return startPayFlow(chatId, userId);
+  if (text === "/operasional" || text === "/ops") return startOpsFlow(chatId, userId);
   if (text === "/saldo" || text === "/balance") {
     await send(chatId, await balancesText(), menuKeyboard);
     return;
@@ -875,7 +1117,7 @@ async function handleMessage(msg: TgMessage): Promise<void> {
   if (text === "/help") {
     await send(
       chatId,
-      "Commands:\n/catat or /add — record a new transaction\n/alokasi or /allocate — set a fund's allocation for a period\n/pay or /bayar — pay a ledger debt from a fund\n/saldo or /balance — view bank & fund balances\n/rencana or /planned — view planned vs done transactions, by fund\n/batal or /cancel — cancel the flow in progress\n\nFor amounts, formats like 25.000, 25rb, or 1,5jt are accepted. For dates, e.g. 21 Nov 2026, 21/11/2026, 2026-11-21.",
+      "Commands:\n/catat or /add — record a new transaction\n/alokasi or /allocate — set a fund's allocation for a period\n/pay or /bayar — pay a ledger debt from a fund\n/operasional or /ops — pay an Operational settlement from Operational Reconcile Cash (automatic)\n/saldo or /balance — view bank & fund balances\n/rencana or /planned — view planned vs done transactions, by fund\n/batal or /cancel — cancel the flow in progress\n\nFor amounts, formats like 25.000, 25rb, or 1,5jt are accepted. For dates, e.g. 21 Nov 2026, 21/11/2026, 2026-11-21.",
       menuKeyboard,
     );
     return;
@@ -991,6 +1233,33 @@ async function handleMessage(msg: TgMessage): Promise<void> {
       await send(chatId, "Saving, please wait…");
       return;
     }
+    case "ops_amount": {
+      const amount = parseAmountId(text);
+      const unpaid = (session.ops?.borrowed ?? 0) - (session.ops?.paid ?? 0);
+      if (amount === null || amount <= 0) {
+        await send(chatId, "That amount isn't valid — it must be a number greater than 0. Examples: 18500, 18.500, 18,5rb.", cancelButton);
+        return;
+      }
+      if (amount > unpaid) {
+        await send(chatId, `That exceeds the unpaid remainder of ${formatRupiah(unpaid)}. Enter a smaller amount.`, cancelButton);
+        return;
+      }
+      session.ops = { ...(session.ops ?? {}), amount, date: todayISOJakarta() };
+      await askOpsConfirm(chatId, userId, session.ops);
+      return;
+    }
+    case "ops_settlement": {
+      await send(chatId, "Please tap one of the settlement buttons above — or send /cancel to stop.", cancelButton);
+      return;
+    }
+    case "ops_confirm": {
+      await send(chatId, "Tap ✅ Save to save, or ❌ Cancel.");
+      return;
+    }
+    case "ops_saving": {
+      await send(chatId, "Saving, please wait…");
+      return;
+    }
   }
 }
 
@@ -1009,6 +1278,7 @@ async function handleCallback(cb: TgCallback): Promise<void> {
   if (data === "menu:catat") return startFlow(chatId, userId);
   if (data === "menu:alokasi") return startAllocFlow(chatId, userId);
   if (data === "menu:pay") return startPayFlow(chatId, userId);
+  if (data === "menu:ops") return startOpsFlow(chatId, userId);
   if (data === "menu:saldo") {
     await send(chatId, await balancesText(), menuKeyboard);
     return;
@@ -1044,6 +1314,68 @@ async function handleCallback(cb: TgCallback): Promise<void> {
     await send(
       chatId,
       res.error ? `⚠️ Failed to undo: ${res.error.message}` : "↩️ Allocation undone.",
+      menuKeyboard,
+    );
+    return;
+  }
+
+  if (data.startsWith("opundo:")) {
+    // Balikkan pembayaran Operational: turunkan Paid di ledger DAN di
+    // settlement (keduanya adalah sumber kebenaran sisa utang), lalu hapus transaksinya.
+    const [, txId, ledgerId, settlementId, amountStr] = data.split(":");
+    const amount = Number(amountStr);
+    const fresh = await supabase
+      .from("ledger")
+      .select("id, repaid_amount, transaction:transaction_id(amount)")
+      .eq("id", ledgerId)
+      .maybeSingle();
+    const frec = fresh.data as unknown as {
+      repaid_amount: number;
+      transaction: { amount: number } | null;
+    } | null;
+    const set = await supabase
+      .from("operational_settlement")
+      .select("id, borrowed_amount, repaid_amount")
+      .eq("id", settlementId)
+      .maybeSingle();
+    const srec = set.data as unknown as { borrowed_amount: number; repaid_amount: number } | null;
+    if (fresh.error || !frec?.transaction || set.error || !srec) {
+      await send(chatId, "⚠️ Failed to undo: ledger or settlement not found.", menuKeyboard);
+      return;
+    }
+    const total = Number(frec.transaction.amount);
+    const newLedgerPaid = Math.max(0, Number(frec.repaid_amount) - amount);
+    const updLedger = await supabase
+      .from("ledger")
+      .update({
+        repaid_amount: newLedgerPaid,
+        repayment_status: newLedgerPaid >= total ? "paid" : newLedgerPaid > 0 ? "partial" : "pending",
+      })
+      .eq("id", ledgerId);
+    if (updLedger.error) {
+      await send(chatId, `⚠️ Failed to undo: ${updLedger.error.message}`, menuKeyboard);
+      return;
+    }
+    const borrowed = Number(srec.borrowed_amount);
+    const newSetPaid = Math.max(0, Number(srec.repaid_amount) - amount);
+    const updSet = await supabase
+      .from("operational_settlement")
+      .update({
+        repaid_amount: newSetPaid,
+        repayment_status: newSetPaid >= borrowed ? "paid" : newSetPaid > 0 ? "partial" : "pending",
+        status: newSetPaid >= borrowed ? "reconciled" : "partial",
+      })
+      .eq("id", settlementId);
+    if (updSet.error) {
+      await send(chatId, `⚠️ Failed to undo: ${updSet.error.message}`, menuKeyboard);
+      return;
+    }
+    const del = await supabase.from("transaction").delete().eq("id", txId);
+    await send(
+      chatId,
+      del.error
+        ? `⚠️ The ledger and settlement were restored, but deleting the payment transaction failed: ${del.error.message}`
+        : "↩️ Operational payment reversed (ledger and settlement restored, transaction deleted).",
       menuKeyboard,
     );
     return;
@@ -1214,6 +1546,31 @@ async function handleCallback(cb: TgCallback): Promise<void> {
 
   if (data === "pcf:save" && session.step === "pay_confirm") {
     await doPaySave(chatId, userId, session);
+    return;
+  }
+
+  if (data.startsWith("ops:") && session.step === "ops_settlement") {
+    const id = data.slice("ops:".length);
+    const open = await openOperationalSettlements();
+    const picked = open.find((s) => s.id === id);
+    if (!picked) {
+      await send(chatId, "That settlement is no longer unpaid. Let's start over.", menuKeyboard);
+      await clearSession(chatId);
+      return;
+    }
+    session.ops = {
+      settlementId: picked.id,
+      ledgerId: picked.ledgerId ?? undefined,
+      settlementName: picked.name,
+      borrowed: picked.borrowed,
+      paid: picked.paid,
+    };
+    await askOpsAmount(chatId, userId, session.ops);
+    return;
+  }
+
+  if (data === "ocf:save" && session.step === "ops_confirm") {
+    await doOpsSave(chatId, userId, session);
     return;
   }
 }
