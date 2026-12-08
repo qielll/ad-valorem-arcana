@@ -48,15 +48,35 @@ transaction deleted). Amounts above the unpaid remainder are rejected.
 > database — it adds the `transaction.ledger_id` column the payment
 > transactions rely on.
 
+The bot can also **pay an Operational settlement** (Pay Operational),
+mirroring the web's Operational list repayment (PR #10):
+
+```
+Settlement -> Amount -> Confirmation -> Saved
+```
+
+Only settlements with an unpaid remainder (and a ledger row) are offered.
+There is no paying-fund picker: the payment always comes from the account
+"Operational Reconcile Cash" (Outcome, no bank, feeds no fund), automatically.
+Saving records a payment transaction from that account (dated today, category
+`Ledger`, `ledger_id` set), raises the ledger's Paid amount, and raises the
+settlement's Paid amount / status (Partial → Reconciled) in the same step.
+The confirmation screen shows the unpaid remainder after the payment, and the
+Undo button reverses all three (ledger, settlement, transaction deleted).
+Amounts above the unpaid remainder are rejected. If the account is missing or
+not set up as Outcome / no bank / no fund, saving fails with a message telling
+you to fix it on the Accounts list.
+
 Available commands (Indonesian commands keep working; English aliases were
 added alongside them):
 
 | Command | What it does |
 |---|---|
-| `/start` | Show the menu (Add Transaction / Allocate Funds / Pay Ledger / View Balances / Planned Transactions) |
+| `/start` | Show the menu (Add Transaction / Allocate Funds / Pay Ledger / Pay Operational / View Balances / Planned Transactions) |
 | `/catat` or `/add` | Start the recording flow |
 | `/alokasi` or `/allocate` | Start the allocation flow |
 | `/pay` or `/bayar` | Start the ledger payment flow |
+| `/operasional` or `/ops` | Pay an Operational settlement from Operational Reconcile Cash (automatic, no fund picker) |
 | `/saldo` or `/balance` | Bank balances (Spending/Savings) and all fund balances |
 | `/rencana` or `/planned` | View planned vs done transactions for the current period, by fund — pick a fund (or All funds) and see ✅ Done (completed) and 🕓 Not done yet (planned), with totals per group. Read-only; account-sourced rows have no fund, so they are not shown. |
 | `/batal` or `/cancel` | Cancel the flow in progress |
